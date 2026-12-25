@@ -1,0 +1,246 @@
+//! Typed Discord Gateway v10 Dispatch event parsers (`tinocord.events`).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.string as s;
+import .error : DiscordErr;
+
+/// Dispatch event kinds supported by tinocord v0.1.
+pub enum EventKind {
+    Unknown,
+    Ready,
+    MessageCreate,
+    MessageUpdate,
+    MessageDelete,
+    MessageReactionAdd,
+    GuildCreate,
+}
+
+pub proc parse_event_kind(event_name: str): EventKind {
+    if s.eq(event_name, "READY") { return .Ready; }
+    if s.eq(event_name, "MESSAGE_CREATE") { return .MessageCreate; }
+    if s.eq(event_name, "MESSAGE_UPDATE") { return .MessageUpdate; }
+    if s.eq(event_name, "MESSAGE_DELETE") { return .MessageDelete; }
+    if s.eq(event_name, "MESSAGE_REACTION_ADD") { return .MessageReactionAdd; }
+    if s.eq(event_name, "GUILD_CREATE") { return .GuildCreate; }
+    return .Unknown;
+}
+
+pub struct ReadyEvent {
+    pub session_id: String;
+    pub resume_gateway_url: String;
+    pub user_id: String;
+    pub username: String;
+    pub is_bot: bool;
+}
+
+pub proc (e: &mut ReadyEvent) deinit(): void {
+    e.&.session_id.deinit();
+    e.&.resume_gateway_url.deinit();
+    e.&.user_id.deinit();
+    e.&.username.deinit();
+}
+
+pub struct MessageEvent {
+    pub id: String;
+    pub channel_id: String;
+    pub guild_id: String;
+    pub author_id: String;
+    pub author_username: String;
+    pub author_is_bot: bool;
+    pub content: String;
+}
+
+pub proc (e: &mut MessageEvent) deinit(): void {
+    e.&.id.deinit();
+    e.&.channel_id.deinit();
+    e.&.guild_id.deinit();
+    e.&.author_id.deinit();
+    e.&.author_username.deinit();
+    e.&.content.deinit();
+}
+
+pub struct MessageDeleteEvent {
+    pub id: String;
+    pub channel_id: String;
+    pub guild_id: String;
+}
+
+pub proc (e: &mut MessageDeleteEvent) deinit(): void {
+    e.&.id.deinit();
+    e.&.channel_id.deinit();
+    e.&.guild_id.deinit();
+}
+
+pub struct ReactionAddEvent {
+    pub user_id: String;
+    pub channel_id: String;
+    pub message_id: String;
+    pub guild_id: String;
+    pub emoji_name: String;
+    pub emoji_id: String;
+}
+
+pub proc (e: &mut ReactionAddEvent) deinit(): void {
+    e.&.user_id.deinit();
+    e.&.channel_id.deinit();
+    e.&.message_id.deinit();
+    e.&.guild_id.deinit();
+    e.&.emoji_name.deinit();
+    e.&.emoji_id.deinit();
+}
+
+pub struct GuildCreateEvent {
+    pub id: String;
+    pub name: String;
+    pub member_count: i64;
+}
+
+pub proc (e: &mut GuildCreateEvent) deinit(): void {
+    e.&.id.deinit();
+    e.&.name.deinit();
+}
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+proc opt_bool(obj: jv.JsonValue, key: str): bool {
+    let v = obj.get_bool(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return false;
+}
+
+proc opt_i64(obj: jv.JsonValue, key: str): i64 {
+    let v = obj.get_i64(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return 0;
+}
+
+proc get_d_object(a: &mut Arena, raw_json: str): DiscordErr!jv.JsonValue {
+    let root: jv.JsonValue = jp.parse(a, raw_json) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    let d_opt = root.get("d");
+    if d_opt.is_none() {
+        return DiscordErr.JsonError;
+    }
+    let d: jv.JsonValue = d_opt.unwrap();
+    if !d.is_object() {
+        return DiscordErr.JsonError;
+    }
+    return d;
+}
+
+pub proc parse_ready(raw_json: str): DiscordErr!ReadyEvent {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let d: jv.JsonValue = try get_d_object(&mut arena, raw_json);
+
+    mut uid: str = "";
+    mut uname: str = "";
+    mut ubot: bool = false;
+    let u_opt = d.get("user");
+    if u_opt.is_some() and u_opt.unwrap().is_object() {
+        let u: jv.JsonValue = u_opt.unwrap();
+        uid = opt_str(u, "id");
+        uname = opt_str(u, "username");
+        ubot = opt_bool(u, "bot");
+    }
+
+    return ReadyEvent {
+        .session_id = String.from_str(opt_str(d, "session_id")),
+        .resume_gateway_url = String.from_str(opt_str(d, "resume_gateway_url")),
+        .user_id = String.from_str(uid),
+        .username = String.from_str(uname),
+        .is_bot = ubot,
+    };
+}
+
+pub proc parse_message(raw_json: str): DiscordErr!MessageEvent {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let d: jv.JsonValue = try get_d_object(&mut arena, raw_json);
+
+    mut aid: str = "";
+    mut auser: str = "";
+    mut abot: bool = false;
+    let a_opt = d.get("author");
+    if a_opt.is_some() and a_opt.unwrap().is_object() {
+        let a: jv.JsonValue = a_opt.unwrap();
+        aid = opt_str(a, "id");
+        auser = opt_str(a, "username");
+        abot = opt_bool(a, "bot");
+    }
+
+    return MessageEvent {
+        .id = String.from_str(opt_str(d, "id")),
+        .channel_id = String.from_str(opt_str(d, "channel_id")),
+        .guild_id = String.from_str(opt_str(d, "guild_id")),
+        .author_id = String.from_str(aid),
+        .author_username = String.from_str(auser),
+        .author_is_bot = abot,
+        .content = String.from_str(opt_str(d, "content")),
+    };
+}
+
+pub proc parse_message_delete(raw_json: str): DiscordErr!MessageDeleteEvent {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let d: jv.JsonValue = try get_d_object(&mut arena, raw_json);
+
+    return MessageDeleteEvent {
+        .id = String.from_str(opt_str(d, "id")),
+        .channel_id = String.from_str(opt_str(d, "channel_id")),
+        .guild_id = String.from_str(opt_str(d, "guild_id")),
+    };
+}
+
+pub proc parse_reaction_add(raw_json: str): DiscordErr!ReactionAddEvent {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let d: jv.JsonValue = try get_d_object(&mut arena, raw_json);
+
+    mut ename: str = "";
+    mut eid: str = "";
+    let e_opt = d.get("emoji");
+    if e_opt.is_some() and e_opt.unwrap().is_object() {
+        let em: jv.JsonValue = e_opt.unwrap();
+        ename = opt_str(em, "name");
+        eid = opt_str(em, "id");
+    }
+
+    return ReactionAddEvent {
+        .user_id = String.from_str(opt_str(d, "user_id")),
+        .channel_id = String.from_str(opt_str(d, "channel_id")),
+        .message_id = String.from_str(opt_str(d, "message_id")),
+        .guild_id = String.from_str(opt_str(d, "guild_id")),
+        .emoji_name = String.from_str(ename),
+        .emoji_id = String.from_str(eid),
+    };
+}
+
+pub proc parse_guild_create(raw_json: str): DiscordErr!GuildCreateEvent {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let d: jv.JsonValue = try get_d_object(&mut arena, raw_json);
+
+    return GuildCreateEvent {
+        .id = String.from_str(opt_str(d, "id")),
+        .name = String.from_str(opt_str(d, "name")),
+        .member_count = opt_i64(d, "member_count"),
+    };
+}

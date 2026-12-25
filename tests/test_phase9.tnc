@@ -1,0 +1,75 @@
+//! Phase 9 built-in `#test` suite for tinocord v0.1.0 (Typed event parser).
+
+import std.string as s;
+import ..src.events as ev;
+import ..src.events : EventKind, ReadyEvent, MessageEvent, MessageDeleteEvent, ReactionAddEvent, GuildCreateEvent;
+
+#test "phase9: event kind string mapping"
+proc test_event_kind(): void {
+    @assert(ev.parse_event_kind("READY") == EventKind.Ready);
+    @assert(ev.parse_event_kind("MESSAGE_CREATE") == EventKind.MessageCreate);
+    @assert(ev.parse_event_kind("MESSAGE_UPDATE") == EventKind.MessageUpdate);
+    @assert(ev.parse_event_kind("MESSAGE_DELETE") == EventKind.MessageDelete);
+    @assert(ev.parse_event_kind("MESSAGE_REACTION_ADD") == EventKind.MessageReactionAdd);
+    @assert(ev.parse_event_kind("GUILD_CREATE") == EventKind.GuildCreate);
+    @assert(ev.parse_event_kind("SOMETHING_ELSE") == EventKind.Unknown);
+}
+
+#test "phase9: parse READY event"
+proc test_parse_ready(): void {
+    let raw: str = "{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://r.discord.gg\",\"user\":{\"id\":\"99\",\"username\":\"Tinocord\",\"bot\":true}}}";
+    mut r: ReadyEvent = ev.parse_ready(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer r.deinit();
+    @assert(s.eq(r.session_id.as_str(), "s1"));
+    @assert(s.eq(r.resume_gateway_url.as_str(), "wss://r.discord.gg"));
+    @assert(s.eq(r.user_id.as_str(), "99"));
+    @assert(s.eq(r.username.as_str(), "Tinocord"));
+    @assert(r.is_bot);
+}
+
+#test "phase9: parse MESSAGE_CREATE event"
+proc test_parse_message(): void {
+    let raw: str = "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":2,\"d\":{\"id\":\"10\",\"channel_id\":\"20\",\"guild_id\":\"30\",\"content\":\"!ping\",\"author\":{\"id\":\"40\",\"username\":\"dev\",\"bot\":false}}}";
+    mut m: MessageEvent = ev.parse_message(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    @assert(s.eq(m.id.as_str(), "10"));
+    @assert(s.eq(m.channel_id.as_str(), "20"));
+    @assert(s.eq(m.guild_id.as_str(), "30"));
+    @assert(s.eq(m.author_id.as_str(), "40"));
+    @assert(s.eq(m.author_username.as_str(), "dev"));
+    @assert(!m.author_is_bot);
+    @assert(s.eq(m.content.as_str(), "!ping"));
+}
+
+#test "phase9: parse MESSAGE_DELETE, REACTION_ADD, GUILD_CREATE"
+proc test_parse_others(): void {
+    mut del: MessageDeleteEvent = ev.parse_message_delete("{\"op\":0,\"t\":\"MESSAGE_DELETE\",\"d\":{\"id\":\"1\",\"channel_id\":\"2\",\"guild_id\":\"3\"}}") catch {
+        @assert(false);
+        return;
+    };
+    defer del.deinit();
+    @assert(s.eq(del.id.as_str(), "1"));
+    @assert(s.eq(del.channel_id.as_str(), "2"));
+
+    mut rx: ReactionAddEvent = ev.parse_reaction_add("{\"op\":0,\"t\":\"MESSAGE_REACTION_ADD\",\"d\":{\"user_id\":\"5\",\"channel_id\":\"6\",\"message_id\":\"7\",\"guild_id\":\"8\",\"emoji\":{\"name\":\"wave\",\"id\":\"\"}}}") catch {
+        @assert(false);
+        return;
+    };
+    defer rx.deinit();
+    @assert(s.eq(rx.emoji_name.as_str(), "wave"));
+    @assert(s.eq(rx.message_id.as_str(), "7"));
+
+    mut g: GuildCreateEvent = ev.parse_guild_create("{\"op\":0,\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"100\",\"name\":\"Tinoc Dev\",\"member_count\":42}}") catch {
+        @assert(false);
+        return;
+    };
+    defer g.deinit();
+    @assert(s.eq(g.name.as_str(), "Tinoc Dev"));
+    @assert(g.member_count == 42);
+}
