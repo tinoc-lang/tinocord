@@ -1,0 +1,233 @@
+//! Core Discord REST API v10 endpoints and models (`tinocord.endpoints`).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse;
+
+/// Authenticated bot user returned by `GET /users/@me`.
+pub struct BotUser {
+    pub id: String;
+    pub username: String;
+    pub discriminator: String;
+    pub is_bot: bool;
+}
+
+pub proc (u: &mut BotUser) deinit(): void {
+    u.&.id.deinit();
+    u.&.username.deinit();
+    u.&.discriminator.deinit();
+}
+
+/// Gateway connection metadata returned by `GET /gateway/bot`.
+pub struct GatewayBotInfo {
+    pub url: String;
+    pub shards: i64;
+}
+
+pub proc (g: &mut GatewayBotInfo) deinit(): void {
+    g.&.url.deinit();
+}
+
+/// Message summary returned by send/edit message endpoints.
+pub struct SentMessage {
+    pub id: String;
+    pub channel_id: String;
+    pub content: String;
+}
+
+pub proc (m: &mut SentMessage) deinit(): void {
+    m.&.id.deinit();
+    m.&.channel_id.deinit();
+    m.&.content.deinit();
+}
+
+// === Path Builders ===
+
+pub proc path_me(): str {
+    return "/users/@me";
+}
+
+pub proc path_gateway_bot(): str {
+    return "/gateway/bot";
+}
+
+pub proc path_channel_messages(channel_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/messages");
+    return p;
+}
+
+pub proc path_channel_message(channel_id: str, message_id: str): String {
+    mut p: String = path_channel_messages(channel_id);
+    p.push_byte(47); // '/'
+    p.push_str(message_id);
+    return p;
+}
+
+pub proc path_add_reaction(channel_id: str, message_id: str, emoji_encoded: str): String {
+    mut p: String = path_channel_message(channel_id, message_id);
+    p.push_str("/reactions/");
+    p.push_str(emoji_encoded);
+    p.push_str("/@me");
+    return p;
+}
+
+// === JSON Body Builders ===
+
+pub proc build_message_body(content: str): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("content", content);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === JSON Parsers ===
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+pub proc parse_bot_user(json_body: str): DiscordErr!BotUser {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    let bot_opt = root.get_bool("bot");
+    mut is_bot: bool = false;
+    if bot_opt.is_some() {
+        is_bot = bot_opt.unwrap();
+    }
+    return BotUser {
+        .id = String.from_str(opt_str(root, "id")),
+        .username = String.from_str(opt_str(root, "username")),
+        .discriminator = String.from_str(opt_str(root, "discriminator")),
+        .is_bot = is_bot,
+    };
+}
+
+pub proc parse_gateway_bot(json_body: str): DiscordErr!GatewayBotInfo {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    let shards_opt = root.get_i64("shards");
+    mut shards: i64 = 1;
+    if shards_opt.is_some() {
+        shards = shards_opt.unwrap();
+    }
+    return GatewayBotInfo {
+        .url = String.from_str(opt_str(root, "url")),
+        .shards = shards,
+    };
+}
+
+pub proc parse_sent_message(json_body: str): DiscordErr!SentMessage {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    return SentMessage {
+        .id = String.from_str(opt_str(root, "id")),
+        .channel_id = String.from_str(opt_str(root, "channel_id")),
+        .content = String.from_str(opt_str(root, "content")),
+    };
+}
+
+// === Live REST Endpoints ===
+
+proc ensure_ok(status: u16): DiscordErr!void {
+    if status == 429 {
+        return DiscordErr.RateLimited;
+    }
+    if status == 401 {
+        return DiscordErr.InvalidToken;
+    }
+    if status < 200 or status >= 300 {
+        return DiscordErr.HttpError;
+    }
+    return;
+}
+
+/// Calls `GET /users/@me`.
+pub proc get_current_user(c: RestClient): DiscordErr!BotUser {
+    mut resp: HttpResponse = try c.get(path_me());
+    defer resp.deinit();
+    try ensure_ok(resp.status);
+    return parse_bot_user(resp.body.as_str());
+}
+
+/// Calls `GET /gateway/bot`.
+pub proc get_gateway_bot(c: RestClient): DiscordErr!GatewayBotInfo {
+    mut resp: HttpResponse = try c.get(path_gateway_bot());
+    defer resp.deinit();
+    try ensure_ok(resp.status);
+    return parse_gateway_bot(resp.body.as_str());
+}
+
+/// Sends a message to `channel_id` via `POST /channels/{id}/messages`.
+pub proc send_message(c: RestClient, channel_id: str, content: str): DiscordErr!SentMessage {
+    mut path: String = path_channel_messages(channel_id);
+    defer path.deinit();
+    mut body: String = build_message_body(content);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try ensure_ok(resp.status);
+    return parse_sent_message(resp.body.as_str());
+}
+
+/// Edits an existing message via `PATCH /channels/{id}/messages/{message_id}`.
+pub proc edit_message(c: RestClient, channel_id: str, message_id: str, content: str): DiscordErr!SentMessage {
+    mut path: String = path_channel_message(channel_id, message_id);
+    defer path.deinit();
+    mut body: String = build_message_body(content);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.patch(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try ensure_ok(resp.status);
+    return parse_sent_message(resp.body.as_str());
+}
+
+/// Deletes a message via `DELETE /channels/{id}/messages/{message_id}`.
+pub proc delete_message(c: RestClient, channel_id: str, message_id: str): DiscordErr!void {
+    mut path: String = path_channel_message(channel_id, message_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try c.delete(path.as_str());
+    defer resp.deinit();
+    try ensure_ok(resp.status);
+    return;
+}
+
+/// Adds a reaction via `PUT /channels/{id}/messages/{message_id}/reactions/{emoji}/@me`.
+/// Pass URL-encoded emoji (e.g. `"%F0%9F%91%8B"` for wave).
+pub proc add_reaction(c: RestClient, channel_id: str, message_id: str, emoji_encoded: str): DiscordErr!void {
+    mut path: String = path_add_reaction(channel_id, message_id, emoji_encoded);
+    defer path.deinit();
+    mut resp: HttpResponse = try c.put(path.as_str(), "");
+    defer resp.deinit();
+    try ensure_ok(resp.status);
+    return;
+}

@@ -1,0 +1,77 @@
+//! Phase 5 built-in `#test` suite for tinocord v0.1.0 (Core REST endpoints).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.endpoints as ep;
+import ..src.endpoints : BotUser, GatewayBotInfo, SentMessage;
+
+proc bad_user_fails(body: str): bool {
+    let _ = ep.parse_bot_user(body) catch {
+        return true;
+    };
+    return false;
+}
+
+#test "phase5: endpoint path builders"
+proc test_paths(): void {
+    @assert(s.eq(ep.path_me(), "/users/@me"));
+    @assert(s.eq(ep.path_gateway_bot(), "/gateway/bot"));
+
+    mut p_msgs: String = ep.path_channel_messages("12345");
+    defer p_msgs.deinit();
+    @assert(s.eq(p_msgs.as_str(), "/channels/12345/messages"));
+
+    mut p_msg: String = ep.path_channel_message("12345", "67890");
+    defer p_msg.deinit();
+    @assert(s.eq(p_msg.as_str(), "/channels/12345/messages/67890"));
+
+    mut p_rx: String = ep.path_add_reaction("12345", "67890", "%F0%9F%91%8B");
+    defer p_rx.deinit();
+    @assert(s.eq(p_rx.as_str(), "/channels/12345/messages/67890/reactions/%F0%9F%91%8B/@me"));
+}
+
+#test "phase5: build JSON message body"
+proc test_message_body(): void {
+    mut body: String = ep.build_message_body("hello \"discord\"");
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"content\":\"hello \\\"discord\\\"\""));
+}
+
+#test "phase5: parse GET /users/@me response"
+proc test_parse_bot_user(): void {
+    let raw: str = "{\"id\":\"80351110224678912\",\"username\":\"tinocord\",\"discriminator\":\"0\",\"bot\":true}";
+    mut u: BotUser = ep.parse_bot_user(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer u.deinit();
+    @assert(s.eq(u.id.as_str(), "80351110224678912"));
+    @assert(s.eq(u.username.as_str(), "tinocord"));
+    @assert(u.is_bot);
+}
+
+#test "phase5: parse GET /gateway/bot response"
+proc test_parse_gateway_bot(): void {
+    let raw: str = "{\"url\":\"wss://gateway.discord.gg\",\"shards\":1}";
+    mut g: GatewayBotInfo = ep.parse_gateway_bot(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer g.deinit();
+    @assert(s.eq(g.url.as_str(), "wss://gateway.discord.gg"));
+    @assert(g.shards == 1);
+}
+
+#test "phase5: parse message create/edit response"
+proc test_parse_sent_message(): void {
+    let raw: str = "{\"id\":\"111\",\"channel_id\":\"222\",\"content\":\"hi\"}";
+    mut m: SentMessage = ep.parse_sent_message(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    @assert(s.eq(m.id.as_str(), "111"));
+    @assert(s.eq(m.channel_id.as_str(), "222"));
+    @assert(s.eq(m.content.as_str(), "hi"));
+    @assert(bad_user_fails("not json"));
+}

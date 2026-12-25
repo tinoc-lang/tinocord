@@ -1,0 +1,65 @@
+//! Live Phase 5 smoke test against the real Discord API v10.
+//!
+//! Usage on Termux:
+//!   export DISCORD_TOKEN="your_bot_token"
+//!   export DISCORD_CHANNEL_ID="your_test_channel_id"   # optional
+//!   tinoc run examples/rest_smoke_test.tnc
+
+import std.io;
+import std.os;
+import ..src.config : DiscordConfig;
+import ..src.intents : Intents;
+import ..src.rest : RestClient;
+import ..src.endpoints as ep;
+import ..src.endpoints : BotUser, GatewayBotInfo, SentMessage;
+
+pub proc main(): i32 {
+    let tok_opt = os.env("DISCORD_TOKEN");
+    if tok_opt.is_none() {
+        io.println("Set DISCORD_TOKEN first:");
+        io.println("  export DISCORD_TOKEN=\"your_bot_token\"");
+        io.println("  export DISCORD_CHANNEL_ID=\"optional_channel_id\"");
+        return 1;
+    }
+    let token: str = tok_opt.unwrap();
+    let cfg: DiscordConfig = DiscordConfig.new(token, Intents.default_non_privileged());
+    let client: RestClient = RestClient.new(cfg);
+
+    // 1. Verify bot token via GET /users/@me
+    mut me: BotUser = ep.get_current_user(client) catch {
+        io.println("FAIL: GET /users/@me failed (check token or OpenSSL/network)");
+        return 1;
+    };
+    defer me.deinit();
+    io.printlnf("OK: logged in as {} (id={})", me.username, me.id);
+
+    // 2. Fetch Gateway URL via GET /gateway/bot
+    mut gw: GatewayBotInfo = ep.get_gateway_bot(client) catch {
+        io.println("FAIL: GET /gateway/bot failed");
+        return 1;
+    };
+    defer gw.deinit();
+    io.printlnf("OK: gateway url={} shards={}", gw.url, gw.shards);
+
+    // 3. Optional: send a real message + wave reaction
+    let ch_opt = os.env("DISCORD_CHANNEL_ID");
+    if ch_opt.is_some() {
+        let ch_id: str = ch_opt.unwrap();
+        mut msg: SentMessage = ep.send_message(client, ch_id, "Hello from tinocord v0.1 Phase 5!") catch {
+            io.println("FAIL: POST /channels/{id}/messages failed (check channel ID and bot permissions)");
+            return 1;
+        };
+        defer msg.deinit();
+        io.printlnf("OK: sent message id={}", msg.id);
+
+        ep.add_reaction(client, ch_id, msg.id.as_str(), "%F0%9F%91%8B") catch {
+            io.println("WARN: reaction failed (missing Add Reactions permission?)");
+            return 0;
+        };
+        io.println("OK: added wave reaction!");
+    } else {
+        io.println("TIP: set DISCORD_CHANNEL_ID to also test sending a real message.");
+    }
+
+    return 0;
+}

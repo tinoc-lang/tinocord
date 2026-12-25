@@ -2,7 +2,7 @@
 
 Discord API v10 and Bot library for [Tinoc](https://github.com/tinoc-lang).
 
-Status: **v0.1.0 — Phase 4 of 15 complete.**
+Status: **v0.1.0 — Phase 5 of 15 complete.**
 
 ## Requirements
 
@@ -16,13 +16,21 @@ tinoc check src/mod.tnc
 tinoc test --all
 ```
 
+## Live REST Smoke Test (Real Discord Bot Token)
+
+```bash
+export DISCORD_TOKEN="your_bot_token"
+export DISCORD_CHANNEL_ID="your_test_channel_id"
+tinoc run examples/rest_smoke_test.tnc
+```
+
 ## 15-Phase Roadmap (v0.1)
 
 - [x] **Phase 1:** Repo scaffold (`tinoc.tncc`), core errors, `Snowflake`, `Intents`, `DiscordConfig`, unit tests
 - [x] **Phase 2:** TLS stream wrapper (OpenSSL `extern` over `std.net.tcp`)
 - [x] **Phase 3:** HTTPS REST client for `discord.com/api/v10` (plus built-in `#test` suites for Phases 1–3)
 - [x] **Phase 4:** Rate-limit bucket handler (`X-RateLimit-*` & `429 retry_after`)
-- [ ] **Phase 5:** Core REST endpoints (`@me`, `/gateway/bot`, send/edit/delete message, reactions) — *first real bot token test!*
+- [x] **Phase 5:** Core REST endpoints (`@me`, `/gateway/bot`, send/edit/delete message, reactions) + live smoke test
 - [ ] **Phase 6:** RFC 6455 WebSocket client (`sha1` + `base64` over TLS)
 - [ ] **Phase 7:** Gateway payloads & opcodes (`Hello`, `Identify`, `Heartbeat`, `Dispatch`, `Reconnect`)
 - [ ] **Phase 8:** Heartbeat loop, sequence tracking & session resume
