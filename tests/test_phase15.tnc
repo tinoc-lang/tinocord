@@ -1,0 +1,54 @@
+//! Phase 15 built-in `#test` suite for tinocord v0.1.0 (Environment & .env loader).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.env as env_mod;
+import ..src.env : BotEnv;
+
+#test "phase15: strip_quotes and parse_env_value handle comments, quotes, and export"
+proc test_env_value_parser(): void {
+    @assert(s.eq(env_mod.strip_quotes("  \"abc.def\"  "), "abc.def"));
+    @assert(s.eq(env_mod.strip_quotes("'single'"), "single"));
+    @assert(s.eq(env_mod.strip_quotes("plain"), "plain"));
+
+    let sample: str = "# comment\n\nDISCORD_TOKEN=\"my.bot.token\"\nexport DISCORD_CHANNEL_ID='123456'\nDISCORD_APP_ID=999\n";
+    mut tok: String = env_mod.parse_env_value(sample, "DISCORD_TOKEN");
+    defer tok.deinit();
+    @assert(s.eq(tok.as_str(), "my.bot.token"));
+
+    mut ch: String = env_mod.parse_env_value(sample, "DISCORD_CHANNEL_ID");
+    defer ch.deinit();
+    @assert(s.eq(ch.as_str(), "123456"));
+
+    mut app: String = env_mod.parse_env_value(sample, "DISCORD_APP_ID");
+    defer app.deinit();
+    @assert(s.eq(app.as_str(), "999"));
+
+    mut missing: String = env_mod.parse_env_value(sample, "DISCORD_GUILD_ID");
+    defer missing.deinit();
+    @assert(missing.len() == 0);
+}
+
+#test "phase15: parse_bot_env_text loads full .env configuration"
+proc test_parse_dotenv_full(): void {
+    let sample: str = "DISCORD_TOKEN=tok.123.xyz\nDISCORD_CHANNEL_ID=111\nDISCORD_APP_ID=222\nDISCORD_GUILD_ID=333\n";
+    mut cfg: BotEnv = env_mod.parse_bot_env_text(sample);
+    defer cfg.deinit();
+
+    @assert(cfg.has_token());
+    @assert(s.eq(cfg.token.as_str(), "tok.123.xyz"));
+    @assert(s.eq(cfg.channel_id.as_str(), "111"));
+    @assert(s.eq(cfg.app_id.as_str(), "222"));
+    @assert(s.eq(cfg.guild_id.as_str(), "333"));
+}
+
+#test "phase15: parse_bot_env_text supports simple two-line token.txt fallback"
+proc test_parse_plain_token_txt(): void {
+    let sample: str = "# my local test creds\nraw.token.here\n987654321\n";
+    mut cfg: BotEnv = env_mod.parse_bot_env_text(sample);
+    defer cfg.deinit();
+
+    @assert(cfg.has_token());
+    @assert(s.eq(cfg.token.as_str(), "raw.token.here"));
+    @assert(s.eq(cfg.channel_id.as_str(), "987654321"));
+}

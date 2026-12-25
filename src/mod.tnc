@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 14: REST + Gateway + Embeds + Components + Slash Commands + Interactions).
+//! Version: 0.1.0 (Complete — 15/15 Phases).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -18,3 +18,4 @@ pub import .embed : COLOR_BLURPLE, COLOR_GREEN, COLOR_YELLOW, COLOR_FUCHSIA, COL
 pub import .components : COMPONENT_ACTION_ROW, COMPONENT_BUTTON, COMPONENT_STRING_SELECT, BTN_PRIMARY, BTN_SECONDARY, BTN_SUCCESS, BTN_DANGER, BTN_LINK, Button, SelectOption, StringSelect, ActionRow, build_components_message_body, send_message_with_row;
 pub import .commands : CMD_CHAT_INPUT, CMD_USER, CMD_MESSAGE, OPT_STRING, OPT_INTEGER, OPT_BOOLEAN, OPT_USER, OPT_CHANNEL, OPT_ROLE, CommandOption, SlashCommand, RegisteredCommand, parse_registered_command, path_global_commands, path_global_command, path_guild_commands, path_guild_command, register_global_command, register_guild_command, delete_global_command, delete_guild_command;
 pub import .interactions : INTERACTION_PING, INTERACTION_APPLICATION_COMMAND, INTERACTION_MESSAGE_COMPONENT, INTERACTION_AUTOCOMPLETE, INTERACTION_MODAL_SUBMIT, CALLBACK_PONG, CALLBACK_CHANNEL_MESSAGE, CALLBACK_DEFERRED_CHANNEL_MESSAGE, CALLBACK_DEFERRED_UPDATE_MESSAGE, CALLBACK_UPDATE_MESSAGE, FLAG_EPHEMERAL, InteractionOption, InteractionEvent, parse_interaction, path_interaction_callback, path_original_response, path_followup_message, build_reply_body, build_defer_body, build_embed_reply_body, build_update_body, reply_interaction, defer_interaction, reply_interaction_embed, update_interaction_message, edit_original_response;
+pub import .env : BotEnv, strip_quotes, parse_env_value, parse_bot_env_text, load_env_var, load_bot_env, load_token;

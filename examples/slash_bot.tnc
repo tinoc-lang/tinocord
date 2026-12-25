@@ -1,0 +1,75 @@
+//! Slash command + interaction response example (`tinocord` v0.1.0).
+//!
+//! Reads DISCORD_TOKEN (and optional DISCORD_APP_ID + DISCORD_GUILD_ID to auto-register `/ping`)
+//! from environment, `.env`, or `token.txt`.
+//!
+//! Run:
+//!   tinoc run examples/slash_bot.tnc
+
+import std.io;
+import std.string as s;
+import ..src.config : DiscordConfig;
+import ..src.intents : Intents;
+import ..src.env as env_mod;
+import ..src.env : BotEnv;
+import ..src.rest : RestClient;
+import ..src.events : MessageEvent;
+import ..src.bot : BotClient;
+import ..src.embed : Embed, COLOR_BLURPLE;
+import ..src.commands as cmds;
+import ..src.commands : SlashCommand;
+import ..src.interactions as ix;
+import ..src.interactions : InteractionEvent;
+
+proc on_message(_rest: RestClient, _msg: &MessageEvent): void {
+}
+
+proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
+    if interaction.&.is_command() {
+        let name: str = interaction.&.command_name.as_str();
+        if s.eq(name, "ping") {
+            mut e: Embed = Embed.init();
+            defer e.deinit();
+            e.set_title("Pong from tinocord v0.1.0!");
+            e.set_description("Pure Tinoc Discord API v10 bot.");
+            e.set_color(COLOR_BLURPLE);
+            ix.reply_interaction_embed(rest, interaction, "", &e, false) catch {
+                io.println("[slash_bot] failed to reply to /ping");
+                return;
+            };
+            io.println("[slash_bot] replied to /ping");
+            return;
+        }
+        ix.reply_interaction(rest, interaction, "Unknown command.", true) catch {};
+    }
+}
+
+pub proc main(): i32 {
+    mut env: BotEnv = env_mod.load_bot_env();
+    defer env.deinit();
+    if !env.has_token() {
+        io.println("No token found. Put DISCORD_TOKEN in env, .env, or token.txt.");
+        return 1;
+    }
+
+    let cfg: DiscordConfig = DiscordConfig.new(env.token.as_str(), Intents.default_non_privileged());
+    mut bot: BotClient = BotClient.new(cfg);
+    defer bot.deinit();
+
+    // Optional: register `/ping` in a test guild on startup if APP_ID + GUILD_ID are set.
+    if env.app_id.len() > 0 and env.guild_id.len() > 0 {
+        mut ping_cmd: SlashCommand = SlashCommand.init("ping", "Check if tinocord is alive");
+        defer ping_cmd.deinit();
+        mut reg = cmds.register_guild_command(bot.rest, env.app_id.as_str(), env.guild_id.as_str(), &ping_cmd) catch {
+            io.println("[slash_bot] warning: could not register /ping");
+            bot.run_with_interactions(on_message, on_interaction);
+            return 0;
+        };
+        io.printlnf("[slash_bot] registered /{} (id={})", reg.name.as_str(), reg.id.as_str());
+        reg.deinit();
+    }
+
+    io.println("Starting tinocord slash_bot (Ctrl+C to stop)...");
+    bot.run_with_interactions(on_message, on_interaction);
+    return 0;
+}
