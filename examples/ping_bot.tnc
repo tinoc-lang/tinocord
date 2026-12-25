@@ -1,0 +1,106 @@
+//! Live auto-replying Discord bot example (`tinocord` v0.1 Phase 10).
+//!
+//! Reads DISCORD_TOKEN from environment OR `token.txt` (gitignored).
+//! Make sure "Message Content Intent" is turned ON in the Discord Developer Portal.
+//!
+//! Run:
+//!   tinoc run examples/ping_bot.tnc
+//!
+//! Test in Discord:
+//!   !ping
+//!   !echo hello tinocord
+//!   !react
+
+import std.io;
+import std.os;
+import std.fs;
+import std.collections.string : String;
+import std.string as s;
+import ..src.config : DiscordConfig;
+import ..src.intents : Intents;
+import ..src.rest : RestClient;
+import ..src.endpoints as ep;
+import ..src.events : MessageEvent;
+import ..src.bot as bot_mod;
+import ..src.bot : BotClient, PrefixMatch;
+
+proc load_token(): String {
+    let env_tok = os.env("DISCORD_TOKEN");
+    if env_tok.is_some() {
+        return String.from_str(s.trim(env_tok.unwrap()));
+    }
+    mut content: String = fs.read_to_string("token.txt") catch {
+        return String.init();
+    };
+    defer content.deinit();
+    mut it = s.lines(content.as_str());
+    while true {
+        let l_opt = it.next();
+        if l_opt.is_none() {
+            break;
+        }
+        let line: str = s.trim(l_opt.unwrap());
+        if line.len == 0 or s.starts_with(line, "#") {
+            continue;
+        }
+        if s.starts_with(line, "DISCORD_TOKEN=") {
+            return String.from_str(s.trim(line[14..line.len]));
+        }
+        if !s.starts_with(line, "DISCORD_CHANNEL_ID=") {
+            return String.from_str(line);
+        }
+    }
+    return String.init();
+}
+
+proc on_message(rest: RestClient, msg: &MessageEvent): void {
+    let content: str = s.trim(msg.&.content.as_str());
+    let ch_id: str = msg.&.channel_id.as_str();
+    let msg_id: str = msg.&.id.as_str();
+
+    if s.eq(content, "!ping") {
+        mut sent = ep.send_message(rest, ch_id, "pong from tinocord v0.1!") catch {
+            io.println("[bot] failed to send !ping reply");
+            return;
+        };
+        sent.deinit();
+        io.println("[bot] replied to !ping");
+        return;
+    }
+
+    let em: PrefixMatch = bot_mod.match_command(content, "!echo ");
+    if em.matched and em.args.len > 0 {
+        mut sent = ep.send_message(rest, ch_id, em.args) catch {
+            io.println("[bot] failed to send !echo reply");
+            return;
+        };
+        sent.deinit();
+        io.println("[bot] replied to !echo");
+        return;
+    }
+
+    if s.eq(content, "!react") {
+        ep.add_reaction(rest, ch_id, msg_id, "%F0%9F%91%8B") catch {
+            io.println("[bot] failed to add reaction");
+            return;
+        };
+        io.println("[bot] reacted to !react");
+    }
+}
+
+pub proc main(): i32 {
+    mut token: String = load_token();
+    defer token.deinit();
+    if token.len() == 0 {
+        io.println("No token found. Put DISCORD_TOKEN in env or token.txt.");
+        return 1;
+    }
+
+    let cfg: DiscordConfig = DiscordConfig.new(token.as_str(), Intents.all_message_bot());
+    mut bot: BotClient = BotClient.new(cfg);
+    defer bot.deinit();
+
+    io.println("Starting tinocord ping_bot (Ctrl+C to stop)...");
+    bot.run(on_message);
+    return 0;
+}

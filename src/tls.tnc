@@ -47,6 +47,8 @@ extern <openssl/ssl.h> {
     proc c_ssl_write(ssl: *mut void, buf: *void, num: i32): i32;
     #cname "SSL_get_error"
     proc c_ssl_get_error(ssl: *void, ret: i32): i32;
+    #cname "SSL_pending"
+    proc c_ssl_pending(ssl: *void): i32;
     #cname "SSL_ctrl"
     proc c_ssl_ctrl(ssl: *mut void, cmd: i32, larg: i64, parg: *void): i64;
     #cname "SSL_set1_host"
@@ -246,6 +248,14 @@ pub proc (t: &mut TlsStream) close(): void {
 
 pub proc (t: &TlsStream) is_open(): bool {
     return t.&.open;
+}
+
+/// Returns buffered decrypted bytes already available inside OpenSSL without calling poll().
+pub proc (t: &TlsStream) pending_bytes(): i32 {
+    if !t.&.open or t.&.ssl == nullptr {
+        return 0;
+    }
+    return c_ssl_pending(t.&.ssl);
 }
 
 /// Quick check that OpenSSL can allocate and free a client TLS context.

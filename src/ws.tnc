@@ -373,3 +373,60 @@ pub proc (w: &mut WsClient) close(): void {
 pub proc (w: &WsClient) is_open(): bool {
     return w.&.open;
 }
+
+pub proc (w: &WsClient) socket_fd(): i32 {
+    return w.&.tls.tcp.fd;
+}
+
+/// Decodes the 2-byte big-endian RFC 6455 close code from a CLOSE frame payload (0 if absent).
+pub proc parse_close_code(payload: str): u16 {
+    if payload.len < 2 {
+        return 0;
+    }
+    return (@cast(u16, payload[0]) << 8) | @cast(u16, payload[1]);
+}
+
+/// Returns the optional UTF-8 close reason after the 2-byte close code.
+pub proc parse_close_reason(payload: str): str {
+    if payload.len <= 2 {
+        return "";
+    }
+    return payload[2..payload.len];
+}
+
+/// Reads a complete WebSocket message, reassembling fragmented continuation frames.
+pub proc (w: &mut WsClient) recv_message(): DiscordErr!WsFrame {
+    mut first: WsFrame = try w.&.recv_frame();
+    if first.fin or first.opcode >= 8 {
+        return first;
+    }
+    while true {
+        mut next: WsFrame = w.&.recv_frame() catch {
+            first.deinit();
+            return DiscordErr.GatewayError;
+        };
+        defer next.deinit();
+        if next.opcode == OP_PING {
+            w.&.send_pong(next.payload.as_str()) catch {};
+            continue;
+        }
+        if next.opcode == OP_CLOSE {
+            first.deinit();
+            return WsFrame {
+                .fin = true,
+                .opcode = OP_CLOSE,
+                .payload = String.from_str(next.payload.as_str()),
+            };
+        }
+        first.payload.push_str(next.payload.as_str());
+        if next.fin {
+            first.fin = true;
+            return first;
+        }
+    }
+    return first;
+}
+
+pub proc (w: &WsClient) has_pending_bytes(): bool {
+    return w.&.tls.pending_bytes() > 0;
+}

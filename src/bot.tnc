@@ -1,0 +1,233 @@
+//! High-level Discord Bot client with Gateway loop and auto-reconnect (`tinocord.bot`).
+
+import std.io;
+import std.collections.string : String;
+import std.string as s;
+import std.time;
+import .error : DiscordErr;
+import .config : DiscordConfig, GATEWAY_HOST, GATEWAY_QUERY;
+import .rest : RestClient;
+import .ws as ws_mod;
+import .ws : WsClient, WsFrame, OP_TEXT, OP_PING, OP_CLOSE;
+import .gateway_proto as gw_proto;
+import .gateway_proto : GatewayPacket;
+import .gateway_session as gw_sess;
+import .gateway_session : GatewaySession, GatewayAction;
+import .events as ev;
+import .events : EventKind, MessageEvent;
+
+const POLLIN: i16 = 1;
+
+struct PollFd {
+    fd: i32;
+    events: i16;
+    revents: i16;
+}
+
+extern <poll.h> {
+    #cname "poll"
+    proc c_poll(fds: *mut void, nfds: u64, timeout_ms: i32): i32;
+}
+
+/// Result of matching a prefix command against message content.
+pub struct PrefixMatch {
+    pub matched: bool;
+    pub args: str;
+}
+
+/// Matches `prefix` at the start of `content` (trimmed) and returns remaining args.
+pub proc match_command(content: str, prefix: str): PrefixMatch {
+    let trimmed: str = s.trim(content);
+    if !s.starts_with(trimmed, prefix) {
+        return PrefixMatch { .matched = false, .args = "" };
+    }
+    let rest: str = trimmed[prefix.len..trimmed.len];
+    return PrefixMatch { .matched = true, .args = s.trim(rest) };
+}
+
+proc now_ms(): u64 {
+    let t: i64 = time.unix_ms();
+    if t <= 0 {
+        return 0;
+    }
+    return @cast(u64, t);
+}
+
+proc wait_readable_ms(fd: i32, timeout_ms: i32): i32 {
+    if fd < 0 {
+        return -1;
+    }
+    mut pfd: PollFd = PollFd {
+        .fd = fd,
+        .events = POLLIN,
+        .revents = 0,
+    };
+    return c_poll(@cast(*mut void, &raw mut pfd), 1, timeout_ms);
+}
+
+/// High-level Discord Gateway bot client.
+pub struct BotClient {
+    pub cfg: DiscordConfig;
+    pub rest: RestClient;
+    pub session: GatewaySession;
+    pub running: bool;
+}
+
+pub proc BotClient.new(cfg: DiscordConfig): BotClient {
+    return BotClient {
+        .cfg = cfg,
+        .rest = RestClient.new(cfg),
+        .session = GatewaySession.init(),
+        .running = false,
+    };
+}
+
+pub proc (b: &mut BotClient) deinit(): void {
+    b.&.session.deinit();
+}
+
+pub proc (b: &mut BotClient) stop(): void {
+    b.&.running = false;
+}
+
+proc send_heartbeat_now(ws: &mut WsClient, sess: &mut GatewaySession, t_ms: u64): DiscordErr!void {
+    mut hb: String = gw_proto.build_heartbeat(sess.&.seq);
+    defer hb.deinit();
+    try ws.&.send_text(hb.as_str());
+    sess.&.mark_heartbeat_sent(t_ms);
+    return;
+}
+
+/// Runs a single Gateway WebSocket connection until disconnect or `stop()`.
+pub proc (b: &mut BotClient) run_once(
+    on_message: proc(rest: RestClient, msg: &MessageEvent): void,
+): DiscordErr!void {
+    try b.&.cfg.validate();
+
+    mut host: str = GATEWAY_HOST;
+    if b.&.session.resume_gateway_url.len() > 0 {
+        let extracted: str = gw_sess.extract_host_from_wss(b.&.session.resume_gateway_url.as_str());
+        if extracted.len > 0 {
+            host = extracted;
+        }
+    }
+
+    io.printlnf("[tinocord] connecting to wss://{}{}", host, GATEWAY_QUERY);
+    mut ws: WsClient = try WsClient.connect(host, 443, GATEWAY_QUERY);
+    defer ws.close();
+    ws.set_read_timeout_ms(15000);
+
+    b.&.running = true;
+    while b.&.running and ws.is_open() {
+        let cur_ms: u64 = now_ms();
+        if b.&.session.is_zombie(cur_ms) {
+            io.println("[tinocord] heartbeat ACK missed, reconnecting...");
+            return DiscordErr.GatewayError;
+        }
+        if b.&.session.should_heartbeat(cur_ms) {
+            try send_heartbeat_now(&mut ws, &mut b.&.session, cur_ms);
+        }
+
+        if !ws.has_pending_bytes() {
+            let prc: i32 = wait_readable_ms(ws.socket_fd(), 1000);
+            if prc == 0 {
+                continue;
+            }
+            if prc < 0 {
+                return DiscordErr.GatewayError;
+            }
+        }
+
+        mut frame: WsFrame = try ws.recv_message();
+        defer frame.deinit();
+
+        if frame.opcode == OP_PING {
+            ws.send_pong(frame.payload.as_str()) catch {};
+            continue;
+        }
+        if frame.opcode == OP_CLOSE {
+            let code: u16 = ws_mod.parse_close_code(frame.payload.as_str());
+            let reason: str = ws_mod.parse_close_reason(frame.payload.as_str());
+            let desc: str = gw_proto.close_code_description(code);
+            if reason.len > 0 {
+                io.printlnf("[tinocord] closed ({}): {} [{}]", code, desc, reason);
+            } else {
+                io.printlnf("[tinocord] closed ({}): {}", code, desc);
+            }
+            if gw_proto.is_fatal_close_code(code) {
+                b.&.running = false;
+                return DiscordErr.InvalidConfig;
+            }
+            return DiscordErr.GatewayError;
+        }
+        if frame.opcode != OP_TEXT {
+            continue;
+        }
+
+        mut pkt: GatewayPacket = gw_proto.parse_packet(frame.payload.as_str()) catch {
+            continue;
+        };
+        defer pkt.deinit();
+
+        let action: GatewayAction = b.&.session.handle_packet(&pkt, now_ms());
+        switch action {
+            .SendIdentify => {
+                mut id_json: String = gw_proto.build_identify(b.&.cfg.token, b.&.cfg.intents);
+                defer id_json.deinit();
+                try ws.send_text(id_json.as_str());
+                io.println("[tinocord] sent IDENTIFY");
+            }
+            .SendResume => {
+                mut res_json: String = gw_proto.build_resume(b.&.cfg.token, b.&.session.session_id.as_str(), b.&.session.seq);
+                defer res_json.deinit();
+                try ws.send_text(res_json.as_str());
+                io.println("[tinocord] sent RESUME");
+            }
+            .SendHeartbeat => {
+                try send_heartbeat_now(&mut ws, &mut b.&.session, now_ms());
+            }
+            .ReconnectResume => {
+                io.println("[tinocord] reconnecting to resume session...");
+                return DiscordErr.GatewayError;
+            }
+            .ReconnectFresh => {
+                io.println("[tinocord] session invalidated, starting fresh...");
+                return DiscordErr.GatewayError;
+            }
+            else => {}
+        }
+
+        if pkt.op == gw_proto.GW_DISPATCH {
+            let kind: EventKind = ev.parse_event_kind(pkt.event_name.as_str());
+            if kind == EventKind.Ready {
+                io.println("[tinocord] bot is READY and online!");
+            } else if kind == EventKind.MessageCreate {
+                mut msg: MessageEvent = ev.parse_message(pkt.raw_json.as_str()) catch {
+                    continue;
+                };
+                defer msg.deinit();
+                if !msg.author_is_bot {
+                    on_message(b.&.rest, &msg);
+                }
+            }
+        }
+    }
+    return;
+}
+
+/// Runs the bot continuously with automatic reconnect and resume.
+/// Stops immediately on fatal Discord close codes (4004, 4010-4014).
+pub proc (b: &mut BotClient) run(
+    on_message: proc(rest: RestClient, msg: &MessageEvent): void,
+): void {
+    b.&.running = true;
+    while b.&.running {
+        b.&.run_once(on_message) catch {
+            if !b.&.running {
+                break;
+            }
+            io.println("[tinocord] disconnected, reconnecting in 5s...");
+            time.sleep_ms(5000);
+        };
+    }
+}

@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 9: Core + TLS + REST + Rate-limits + Endpoints + WS + Gateway + Events).
+//! Version: 0.1.0 (Phase 10: Complete live REST + Gateway Bot client).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -13,3 +13,4 @@ pub import .ws : WS_MAGIC, OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PO
 pub import .gateway_proto : GW_DISPATCH, GW_HEARTBEAT, GW_IDENTIFY, GW_PRESENCE_UPDATE, GW_VOICE_STATE_UPDATE, GW_RESUME, GW_RECONNECT, GW_REQUEST_GUILD_MEMBERS, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK, GatewayPacket, build_heartbeat, build_identify, build_resume, parse_packet;
 pub import .gateway_session : GatewayAction, GatewaySession, extract_host_from_wss, apply_ready_dispatch;
 pub import .events : EventKind, ReadyEvent, MessageEvent, MessageDeleteEvent, ReactionAddEvent, GuildCreateEvent, parse_event_kind, parse_ready, parse_message, parse_message_delete, parse_reaction_add, parse_guild_create;
+pub import .bot : PrefixMatch, BotClient, match_command;

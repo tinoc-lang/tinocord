@@ -1,0 +1,70 @@
+//! Phase 10 built-in `#test` suite for tinocord v0.1.0 (High-level Bot client).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.string as s;
+import ..src.config : DiscordConfig;
+import ..src.intents : Intents;
+import ..src.ws as ws_mod;
+import ..src.gateway_proto as gw;
+import ..src.bot as bot_mod;
+import ..src.bot : BotClient, PrefixMatch;
+
+#test "phase10: prefix command matcher"
+proc test_match_command(): void {
+    let m1: PrefixMatch = bot_mod.match_command("!echo hello discord", "!echo ");
+    @assert(m1.matched);
+    @assert(s.eq(m1.args, "hello discord"));
+
+    let m2: PrefixMatch = bot_mod.match_command("  !ping  ", "!ping");
+    @assert(m2.matched);
+    @assert(m2.args.len == 0);
+
+    let m3: PrefixMatch = bot_mod.match_command("hello world", "!ping");
+    @assert(!m3.matched);
+}
+
+#test "phase10: BotClient lifecycle"
+proc test_bot_lifecycle(): void {
+    let cfg: DiscordConfig = DiscordConfig.new(
+        "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.GaBcDe.1234567890abcdefghij",
+        Intents.all_message_bot()
+    );
+    mut b: BotClient = BotClient.new(cfg);
+    defer b.deinit();
+    @assert(!b.running);
+    b.stop();
+    @assert(!b.running);
+}
+
+#test "phase10: close code parsing and fatal detection"
+proc test_close_codes(): void {
+    // 4014 = 0x0FAE
+    mut payload: String = String.init();
+    defer payload.deinit();
+    payload.push_byte(0x0F);
+    payload.push_byte(0xAE);
+    payload.push_str("Disallowed intent(s).");
+
+    @assert(ws_mod.parse_close_code(payload.as_str()) == 4014);
+    @assert(s.eq(ws_mod.parse_close_reason(payload.as_str()), "Disallowed intent(s)."));
+    @assert(gw.is_fatal_close_code(4014));
+    @assert(gw.is_fatal_close_code(4004));
+    @assert(!gw.is_fatal_close_code(4000));
+    @assert(!gw.is_fatal_close_code(1000));
+}
+
+#test "phase10: IDENTIFY payload is valid JSON"
+proc test_identify_valid_json(): void {
+    mut id_json: String = gw.build_identify("MTIz.abc.def", Intents.all_message_bot());
+    defer id_json.deinit();
+
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let root = jp.parse(&mut arena, id_json.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    @assert(root.get_i64("op").unwrap() == 2);
+}

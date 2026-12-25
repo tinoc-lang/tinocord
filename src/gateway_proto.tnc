@@ -147,3 +147,32 @@ pub proc parse_packet(raw_json: str): DiscordErr!GatewayPacket {
         .raw_json = String.from_str(raw_json),
     };
 }
+
+/// Returns true if Discord forbids reconnecting on this Gateway close code.
+pub proc is_fatal_close_code(code: u16): bool {
+    if code == 4004 or code == 4010 or code == 4011 or code == 4012 or code == 4013 or code == 4014 {
+        return true;
+    }
+    return false;
+}
+
+/// Human-readable description for common Discord Gateway v10 close codes.
+pub proc close_code_description(code: u16): str {
+    switch code {
+        4000 => return "Unknown error";
+        4001 => return "Unknown opcode";
+        4002 => return "Decode error";
+        4003 => return "Not authenticated";
+        4004 => return "Authentication failed (invalid bot token)";
+        4005 => return "Already authenticated";
+        4007 => return "Invalid seq";
+        4008 => return "Rate limited";
+        4009 => return "Session timed out";
+        4010 => return "Invalid shard";
+        4011 => return "Sharding required";
+        4012 => return "Invalid API version";
+        4013 => return "Invalid intent(s)";
+        4014 => return "Disallowed intent(s) — enable Privileged Gateway Intents (e.g. Message Content Intent) in Discord Developer Portal -> Bot";
+        else => return "Gateway closed";
+    }
+}
