@@ -1,0 +1,34 @@
+//! Error types returned by tinocord operations.
+
+import std.collections.string : String;
+
+pub enum DiscordErr : error {
+    InvalidSnowflake,
+    InvalidToken,
+    InvalidConfig,
+    HttpError,
+    TlsError,
+    RateLimited,
+    GatewayError,
+    JsonError,
+    IoError,
+}
+
+pub proc (e: DiscordErr) to_str(): str {
+    switch e {
+        .InvalidSnowflake => return "invalid snowflake ID";
+        .InvalidToken => return "invalid bot token";
+        .InvalidConfig => return "invalid client config";
+        .HttpError => return "http request failed";
+        .TlsError => return "tls connection error";
+        .RateLimited => return "rate limited by discord";
+        .GatewayError => return "gateway connection error";
+        .JsonError => return "json parse error";
+        .IoError => return "io error";
+        else => return "unknown discord error";
+    }
+}
+
+pub proc (e: DiscordErr) format_into(out: &mut String): void {
+    out.&.push_str(e.to_str());
+}

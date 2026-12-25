@@ -1,0 +1,33 @@
+{
+    // Project metadata (CLI flags always override values here)
+    package: {
+        name: "tinocord",
+        version: "0.1.0",
+        min_tinoc_version: "beta-v1.0-p1",
+        fingerprint: "0xaa20aab0fd4594af",
+        kind: "lib",              // "bin" | "lib" | "workspace"
+        entry: "src/mod.tnc",    // "src/mod.tnc" for libraries
+    },
+
+    // C backend & linker settings
+    build: {
+        c_std: "c11",             // "c11" (default, tcc/clang/gcc) | "c23"
+        out_dir: "tinoc-out",     // compiled binaries go here
+        links: [],                // native C libs, e.g. ["m", "pthread"]
+        c_flags: [],              // extra flags passed to the C compiler
+    },
+
+    // Formatter & LSP defaults (`tinoc fmt`)
+    fmt: {
+        style: "modern",          // "modern" | "classic"
+        ignore: ["tinoc-out", ".tinoc"],
+    },
+
+    // Test discovery directory (`tinoc test`)
+    test: {
+        dir: "tests",
+    },
+
+    // Local or git dependencies (Phase 2: `tinoc pkg`)
+    deps: {},
+}

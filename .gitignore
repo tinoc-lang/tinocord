@@ -1,0 +1,7 @@
+# Local Tinoc cache, generated C, and fetched packages
+.tinoc/
+
+# Compiled build artifacts
+tinoc-out/
+
+*.o

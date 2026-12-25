@@ -1,0 +1,79 @@
+//! Discord Snowflake 64-bit ID helpers (`tinocord.snowflake`).
+
+import std.collections.string : String;
+import std.string as s;
+import .error : DiscordErr;
+
+/// Discord epoch: 2015-01-01T00:00:00.000Z in Unix milliseconds.
+pub const DISCORD_EPOCH_MS: u64 = 1420070400000;
+
+/// 64-bit Discord identifier containing timestamp, worker, process, and increment bits.
+pub struct Snowflake {
+    pub raw: u64;
+}
+
+pub proc Snowflake.from_u64(v: u64): Snowflake {
+    return Snowflake { .raw = v };
+}
+
+/// Parses a decimal string Snowflake (e.g. `"175928847299117063"`).
+/// Rejects empty strings, non-digit characters, overflow, and zero.
+pub proc Snowflake.parse(text: str): DiscordErr!Snowflake {
+    let trimmed: str = s.trim(text);
+    if trimmed.len == 0 {
+        return DiscordErr.InvalidSnowflake;
+    }
+    mut i: usize = 0;
+    while i < trimmed.len {
+        let ch: u8 = trimmed[i];
+        if ch < 48 or ch > 57 {
+            return DiscordErr.InvalidSnowflake;
+        }
+        i = i + 1;
+    }
+    let v: u64 = s.parse_u64(trimmed) catch {
+        return DiscordErr.InvalidSnowflake;
+    };
+    if v == 0 {
+        return DiscordErr.InvalidSnowflake;
+    }
+    return Snowflake { .raw = v };
+}
+
+pub proc (id: Snowflake) is_valid(): bool {
+    return id.raw != 0;
+}
+
+/// Returns Unix timestamp in milliseconds when this Snowflake was created.
+pub proc (id: Snowflake) timestamp_ms(): u64 {
+    return (id.raw >> 22) + DISCORD_EPOCH_MS;
+}
+
+/// Returns the internal worker ID (5 bits).
+pub proc (id: Snowflake) worker_id(): u8 {
+    return @cast(u8, (id.raw & 0x3E0000) >> 17);
+}
+
+/// Returns the internal process ID (5 bits).
+pub proc (id: Snowflake) process_id(): u8 {
+    return @cast(u8, (id.raw & 0x1F000) >> 12);
+}
+
+/// Returns the per-process increment counter (12 bits).
+pub proc (id: Snowflake) increment(): u16 {
+    return @cast(u16, id.raw & 0xFFF);
+}
+
+pub proc (id: Snowflake) eq(other: Snowflake): bool {
+    return id.raw == other.raw;
+}
+
+pub proc (id: Snowflake) to_string(): String {
+    mut out: String = String.init();
+    out.push_u64(id.raw);
+    return out;
+}
+
+pub proc (id: Snowflake) format_into(out: &mut String): void {
+    out.&.push_u64(id.raw);
+}

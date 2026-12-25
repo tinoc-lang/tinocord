@@ -1,0 +1,81 @@
+//! Phase 1 unit tests for tinocord v0.1.0.
+
+import std.io;
+import std.collections.string : String;
+import std.string as s;
+import ..src.error : DiscordErr;
+import ..src.snowflake : Snowflake, DISCORD_EPOCH_MS;
+import ..src.intents as intents;
+import ..src.intents : Intents;
+import ..src.config as cfg;
+import ..src.config : DiscordConfig;
+
+proc is_bad_snowflake(text: str): bool {
+    let _ = Snowflake.parse(text) catch {
+        return true;
+    };
+    return false;
+}
+
+pub proc main(): i32 {
+    // 1. Snowflake parsing & official Discord docs example:
+    //    "175928847299117063" -> ts=1462015105796, worker=1, process=0, inc=7
+    let id: Snowflake = Snowflake.parse("175928847299117063") catch {
+        io.println("FAIL: could not parse valid snowflake");
+        return 1;
+    };
+    @assert(id.is_valid());
+    @assert(id.raw == 175928847299117063);
+    @assert(id.timestamp_ms() == 1462015105796);
+    @assert(id.worker_id() == 1);
+    @assert(id.process_id() == 0);
+    @assert(id.increment() == 7);
+    @assert(DISCORD_EPOCH_MS == 1420070400000);
+
+    mut id_str: String = id.to_string();
+    defer id_str.deinit();
+    @assert(s.eq(id_str.as_str(), "175928847299117063"));
+
+    // Invalid snowflakes
+    @assert(is_bad_snowflake(""));
+    @assert(is_bad_snowflake("0"));
+    @assert(is_bad_snowflake("123abc"));
+
+    // 2. Intents bitflags
+    let base: Intents = Intents.default_non_privileged();
+    @assert(base.has(intents.GUILDS));
+    @assert(base.has(intents.GUILD_MESSAGES));
+    @assert(base.has(intents.DIRECT_MESSAGES));
+    @assert(!base.has(intents.MESSAGE_CONTENT));
+
+    let msg_bot: Intents = Intents.all_message_bot();
+    @assert(msg_bot.has(intents.MESSAGE_CONTENT));
+
+    let custom: Intents = base.with_flag(intents.GUILD_MEMBERS).without_flag(intents.DIRECT_MESSAGES);
+    @assert(custom.has(intents.GUILD_MEMBERS));
+    @assert(!custom.has(intents.DIRECT_MESSAGES));
+
+    // 3. Config & token validation (fake test token shape)
+    let fake_tok: str = "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.GaBcDe.1234567890abcdefghij";
+    @assert(cfg.validate_token(fake_tok));
+    @assert(!cfg.validate_token(""));
+    @assert(!cfg.validate_token("too.short"));
+    @assert(!cfg.validate_token("bad token with spaces.aaa.bbb"));
+
+    let c: DiscordConfig = DiscordConfig.new(fake_tok, msg_bot);
+    c.validate() catch {
+        io.println("FAIL: valid config failed validate()");
+        return 1;
+    };
+
+    mut auth_hdr: String = cfg.build_auth_header(fake_tok);
+    defer auth_hdr.deinit();
+    @assert(s.starts_with(auth_hdr.as_str(), "Bot "));
+
+    // 4. Error formatting
+    @assert(s.eq(DiscordErr.RateLimited.to_str(), "rate limited by discord"));
+    @assert(s.eq(DiscordErr.InvalidSnowflake.to_str(), "invalid snowflake ID"));
+
+    io.println("PASS: all tinocord v0.1 Phase 1 unit tests passed!");
+    return 0;
+}

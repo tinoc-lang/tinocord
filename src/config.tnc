@@ -1,0 +1,84 @@
+//! Discord API v10 constants, bot config, and token helpers (`tinocord.config`).
+
+import std.collections.string : String;
+import std.string as s;
+import .intents : Intents;
+import .error : DiscordErr;
+
+pub const VERSION: str = "0.1.0";
+pub const API_VERSION: u32 = 10;
+pub const API_HOST: str = "discord.com";
+pub const API_BASE_PATH: str = "/api/v10";
+pub const API_PORT: u16 = 443;
+pub const GATEWAY_HOST: str = "gateway.discord.gg";
+pub const GATEWAY_QUERY: str = "/?v=10&encoding=json";
+pub const USER_AGENT: str = "DiscordBot (https://github.com/tinoc-lang/tinocord, 0.1.0)";
+
+/// Configuration for connecting a Tinoc bot to Discord.
+pub struct DiscordConfig {
+    pub token: str;
+    pub intents: Intents;
+    pub api_host: str;
+    pub api_port: u16;
+    pub user_agent: str;
+}
+
+pub proc DiscordConfig.new(token: str, intents: Intents): DiscordConfig {
+    return DiscordConfig {
+        .token = token,
+        .intents = intents,
+        .api_host = API_HOST,
+        .api_port = API_PORT,
+        .user_agent = USER_AGENT,
+    };
+}
+
+/// Checks basic shape of a Discord bot token (3 non-empty dot-separated parts).
+pub proc validate_token(token: str): bool {
+    let t: str = s.trim(token);
+    if t.len < 20 {
+        return false;
+    }
+    mut parts: u32 = 0;
+    mut cur_len: usize = 0;
+    mut i: usize = 0;
+    while i < t.len {
+        let ch: u8 = t[i];
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13 {
+            return false;
+        }
+        if ch == 46 { // '.'
+            if cur_len == 0 {
+                return false;
+            }
+            parts = parts + 1;
+            cur_len = 0;
+        } else {
+            cur_len = cur_len + 1;
+        }
+        i = i + 1;
+    }
+    if cur_len == 0 {
+        return false;
+    }
+    return parts == 2;
+}
+
+/// Validates config before attempting network calls.
+pub proc (cfg: DiscordConfig) validate(): DiscordErr!void {
+    if !validate_token(cfg.token) {
+        return DiscordErr.InvalidToken;
+    }
+    if cfg.api_host.len == 0 or cfg.api_port == 0 {
+        return DiscordErr.InvalidConfig;
+    }
+    return;
+}
+
+/// Formats the HTTP Authorization header value: `"Bot <token>"`.
+pub proc build_auth_header(token: str): String {
+    mut out: String = String.init();
+    out.push_str("Bot ");
+    out.push_str(s.trim(token));
+    return out;
+}

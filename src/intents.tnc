@@ -1,0 +1,57 @@
+//! Discord Gateway Intent bitflags (`tinocord.intents`).
+
+pub const GUILDS: u64 = 1 << 0;
+pub const GUILD_MEMBERS: u64 = 1 << 1;
+pub const GUILD_MODERATION: u64 = 1 << 2;
+pub const GUILD_EXPRESSIONS: u64 = 1 << 3;
+pub const GUILD_INTEGRATIONS: u64 = 1 << 4;
+pub const GUILD_WEBHOOKS: u64 = 1 << 5;
+pub const GUILD_INVITES: u64 = 1 << 6;
+pub const GUILD_VOICE_STATES: u64 = 1 << 7;
+pub const GUILD_PRESENCES: u64 = 1 << 8;
+pub const GUILD_MESSAGES: u64 = 1 << 9;
+pub const GUILD_MESSAGE_REACTIONS: u64 = 1 << 10;
+pub const GUILD_MESSAGE_TYPING: u64 = 1 << 11;
+pub const DIRECT_MESSAGES: u64 = 1 << 12;
+pub const DIRECT_MESSAGE_REACTIONS: u64 = 1 << 13;
+pub const DIRECT_MESSAGE_TYPING: u64 = 1 << 14;
+pub const MESSAGE_CONTENT: u64 = 1 << 15;
+
+/// Bitset wrapper for Discord Gateway Intents.
+pub struct Intents {
+    pub bits: u64;
+}
+
+pub proc Intents.none(): Intents {
+    return Intents { .bits = 0 };
+}
+
+pub proc Intents.from_raw(bits: u64): Intents {
+    return Intents { .bits = bits };
+}
+
+/// Safe non-privileged preset for basic guild, message, and DM bots.
+pub proc Intents.default_non_privileged(): Intents {
+    return Intents {
+        .bits = GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | DIRECT_MESSAGES,
+    };
+}
+
+/// Preset for classic prefix/text command bots (requires MESSAGE_CONTENT enabled in portal).
+pub proc Intents.all_message_bot(): Intents {
+    return Intents {
+        .bits = GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | DIRECT_MESSAGES | MESSAGE_CONTENT,
+    };
+}
+
+pub proc (i: Intents) has(flag: u64): bool {
+    return (i.bits & flag) == flag;
+}
+
+pub proc (i: Intents) with_flag(flag: u64): Intents {
+    return Intents { .bits = i.bits | flag };
+}
+
+pub proc (i: Intents) without_flag(flag: u64): Intents {
+    return Intents { .bits = i.bits & (~flag) };
+}
