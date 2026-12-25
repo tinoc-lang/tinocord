@@ -1,0 +1,238 @@
+//! Discord API v10 Slash Command builder and registration (`tinocord.commands`).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse;
+
+// Application command types
+pub const CMD_CHAT_INPUT: i64 = 1;
+pub const CMD_USER: i64 = 2;
+pub const CMD_MESSAGE: i64 = 3;
+
+// Application command option types
+pub const OPT_STRING: i64 = 3;
+pub const OPT_INTEGER: i64 = 4;
+pub const OPT_BOOLEAN: i64 = 5;
+pub const OPT_USER: i64 = 6;
+pub const OPT_CHANNEL: i64 = 7;
+pub const OPT_ROLE: i64 = 8;
+
+/// Single parameter/option on a Discord Slash Command.
+pub struct CommandOption {
+    pub opt_type: i64;
+    pub name: String;
+    pub description: String;
+    pub required: bool;
+}
+
+/// Builder for a Discord Application Slash Command (`CHAT_INPUT`).
+pub struct SlashCommand {
+    pub cmd_type: i64;
+    pub name: String;
+    pub description: String;
+    options: Vec(CommandOption);
+}
+
+pub proc SlashCommand.init(name: str, description: str): SlashCommand {
+    return SlashCommand {
+        .cmd_type = CMD_CHAT_INPUT,
+        .name = String.from_str(name),
+        .description = String.from_str(description),
+        .options = Vec(CommandOption).init(),
+    };
+}
+
+pub proc (cmd: &mut SlashCommand) deinit(): void {
+    cmd.&.name.deinit();
+    cmd.&.description.deinit();
+    mut i: usize = 0;
+    let n: usize = cmd.&.options.len();
+    let sl = cmd.&.options.as_mut_slice();
+    while i < n {
+        sl[i].name.deinit();
+        sl[i].description.deinit();
+        i = i + 1;
+    }
+    cmd.&.options.deinit();
+}
+
+pub proc (cmd: &mut SlashCommand) add_option(opt_type: i64, name: str, description: str, required: bool): void {
+    cmd.&.options.push(CommandOption {
+        .opt_type = opt_type,
+        .name = String.from_str(name),
+        .description = String.from_str(description),
+        .required = required,
+    });
+}
+
+pub proc (cmd: &mut SlashCommand) add_string_option(name: str, description: str, required: bool): void {
+    cmd.&.add_option(OPT_STRING, name, description, required);
+}
+
+pub proc (cmd: &mut SlashCommand) add_int_option(name: str, description: str, required: bool): void {
+    cmd.&.add_option(OPT_INTEGER, name, description, required);
+}
+
+pub proc (cmd: &mut SlashCommand) add_bool_option(name: str, description: str, required: bool): void {
+    cmd.&.add_option(OPT_BOOLEAN, name, description, required);
+}
+
+pub proc (cmd: &SlashCommand) option_count(): usize {
+    return cmd.&.options.len();
+}
+
+pub proc (cmd: &SlashCommand) to_json(): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("type", cmd.&.cmd_type);
+    w.field_str("name", cmd.&.name.as_str());
+    w.field_str("description", cmd.&.description.as_str());
+    if cmd.&.options.len() > 0 {
+        w.key("options");
+        w.begin_array();
+        mut i: usize = 0;
+        let n: usize = cmd.&.options.len();
+        while i < n {
+            let opt: CommandOption = cmd.&.options.at(i);
+            w.begin_object();
+            w.field_i64("type", opt.opt_type);
+            w.field_str("name", opt.name.as_str());
+            w.field_str("description", opt.description.as_str());
+            w.field_bool("required", opt.required);
+            w.end_object();
+            i = i + 1;
+        }
+        w.end_array();
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Summary returned by Discord after registering a slash command.
+pub struct RegisteredCommand {
+    pub id: String;
+    pub name: String;
+    pub description: String;
+}
+
+pub proc (r: &mut RegisteredCommand) deinit(): void {
+    r.&.id.deinit();
+    r.&.name.deinit();
+    r.&.description.deinit();
+}
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+pub proc parse_registered_command(json_body: str): DiscordErr!RegisteredCommand {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    return RegisteredCommand {
+        .id = String.from_str(opt_str(root, "id")),
+        .name = String.from_str(opt_str(root, "name")),
+        .description = String.from_str(opt_str(root, "description")),
+    };
+}
+
+// === Endpoint Path Builders ===
+
+pub proc path_global_commands(app_id: str): String {
+    mut p: String = String.from_str("/applications/");
+    p.push_str(app_id);
+    p.push_str("/commands");
+    return p;
+}
+
+pub proc path_global_command(app_id: str, command_id: str): String {
+    mut p: String = path_global_commands(app_id);
+    p.push_byte(47); // '/'
+    p.push_str(command_id);
+    return p;
+}
+
+pub proc path_guild_commands(app_id: str, guild_id: str): String {
+    mut p: String = String.from_str("/applications/");
+    p.push_str(app_id);
+    p.push_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/commands");
+    return p;
+}
+
+pub proc path_guild_command(app_id: str, guild_id: str, command_id: str): String {
+    mut p: String = path_guild_commands(app_id, guild_id);
+    p.push_byte(47); // '/'
+    p.push_str(command_id);
+    return p;
+}
+
+// === Live Registration Endpoints ===
+
+proc check_status(status: u16): DiscordErr!void {
+    if status == 429 { return DiscordErr.RateLimited; }
+    if status == 401 { return DiscordErr.InvalidToken; }
+    if status < 200 or status >= 300 { return DiscordErr.HttpError; }
+    return;
+}
+
+/// Registers (or updates) a global slash command via `POST /applications/{app_id}/commands`.
+pub proc register_global_command(c: RestClient, app_id: str, cmd: &SlashCommand): DiscordErr!RegisteredCommand {
+    mut path: String = path_global_commands(app_id);
+    defer path.deinit();
+    mut body: String = cmd.&.to_json();
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return parse_registered_command(resp.body.as_str());
+}
+
+/// Registers (or updates) a guild slash command via `POST /applications/{app_id}/guilds/{guild_id}/commands`.
+/// Guild commands appear instantly in that server (best for testing).
+pub proc register_guild_command(c: RestClient, app_id: str, guild_id: str, cmd: &SlashCommand): DiscordErr!RegisteredCommand {
+    mut path: String = path_guild_commands(app_id, guild_id);
+    defer path.deinit();
+    mut body: String = cmd.&.to_json();
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return parse_registered_command(resp.body.as_str());
+}
+
+/// Deletes a global slash command.
+pub proc delete_global_command(c: RestClient, app_id: str, command_id: str): DiscordErr!void {
+    mut path: String = path_global_command(app_id, command_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try c.delete(path.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}
+
+/// Deletes a guild slash command.
+pub proc delete_guild_command(c: RestClient, app_id: str, guild_id: str, command_id: str): DiscordErr!void {
+    mut path: String = path_guild_command(app_id, guild_id, command_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try c.delete(path.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}

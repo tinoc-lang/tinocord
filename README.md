@@ -2,7 +2,7 @@
 
 Discord API v10 and Bot library for [Tinoc](https://github.com/tinoc-lang).
 
-Status: **v0.1.0 — Phase 12 of 15 complete.**
+Status: **v0.1.0 — Phase 13 of 15 complete.**
 
 ## Requirements
 
@@ -40,6 +40,6 @@ Commands: `!ping`, `!echo hello`, `!react`.
 - [x] **Phase 10:** High-level Bot client + live `examples/ping_bot.tnc` ✅
 - [x] **Phase 11:** Rich Embed builder (`Embed`, fields, colors, `send_embed`)
 - [x] **Phase 12:** Message components (`Button`, `StringSelect`, `ActionRow`, `send_message_with_row`)
-- [ ] **Phase 13:** Slash command registration (global & guild)
+- [x] **Phase 13:** Slash command registration (`SlashCommand`, global & guild registration/delete)
 - [ ] **Phase 14:** `INTERACTION_CREATE` handling & responses
 - [ ] **Phase 15:** Env loader (`DISCORD_TOKEN`), full tests, docs & `v0.1.0` tag

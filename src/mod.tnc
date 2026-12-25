@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 12: Live REST + Gateway Bot + Embeds + Components).
+//! Version: 0.1.0 (Phase 13: REST + Gateway + Embeds + Components + Slash Commands).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -16,3 +16,4 @@ pub import .events : EventKind, ReadyEvent, MessageEvent, MessageDeleteEvent, Re
 pub import .bot : PrefixMatch, BotClient, match_command;
 pub import .embed : COLOR_BLURPLE, COLOR_GREEN, COLOR_YELLOW, COLOR_FUCHSIA, COLOR_RED, EmbedField, Embed, build_embed_message_body, send_embed;
 pub import .components : COMPONENT_ACTION_ROW, COMPONENT_BUTTON, COMPONENT_STRING_SELECT, BTN_PRIMARY, BTN_SECONDARY, BTN_SUCCESS, BTN_DANGER, BTN_LINK, Button, SelectOption, StringSelect, ActionRow, build_components_message_body, send_message_with_row;
+pub import .commands : CMD_CHAT_INPUT, CMD_USER, CMD_MESSAGE, OPT_STRING, OPT_INTEGER, OPT_BOOLEAN, OPT_USER, OPT_CHANNEL, OPT_ROLE, CommandOption, SlashCommand, RegisteredCommand, parse_registered_command, path_global_commands, path_global_command, path_guild_commands, path_guild_command, register_global_command, register_guild_command, delete_global_command, delete_guild_command;

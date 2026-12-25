@@ -1,0 +1,65 @@
+//! Phase 13 built-in `#test` suite for tinocord v0.1.0 (Slash command registration).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.string as s;
+import ..src.commands as cmds;
+import ..src.commands : SlashCommand, RegisteredCommand;
+
+#test "phase13: global and guild slash command paths"
+proc test_command_paths(): void {
+    mut pg: String = cmds.path_global_commands("111");
+    defer pg.deinit();
+    @assert(s.eq(pg.as_str(), "/applications/111/commands"));
+
+    mut pgd: String = cmds.path_global_command("111", "999");
+    defer pgd.deinit();
+    @assert(s.eq(pgd.as_str(), "/applications/111/commands/999"));
+
+    mut ps: String = cmds.path_guild_commands("111", "222");
+    defer ps.deinit();
+    @assert(s.eq(ps.as_str(), "/applications/111/guilds/222/commands"));
+
+    mut psd: String = cmds.path_guild_command("111", "222", "999");
+    defer psd.deinit();
+    @assert(s.eq(psd.as_str(), "/applications/111/guilds/222/commands/999"));
+}
+
+#test "phase13: SlashCommand builder serializes options"
+proc test_command_json(): void {
+    mut c: SlashCommand = SlashCommand.init("echo", "Repeats your text");
+    defer c.deinit();
+    c.add_string_option("text", "Message to repeat", true);
+    c.add_bool_option("ephemeral", "Only visible to you", false);
+    @assert(c.option_count() == 2);
+
+    mut raw: String = c.to_json();
+    defer raw.deinit();
+
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root = jp.parse(&mut arena, raw.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    @assert(root.get_i64("type").unwrap() == cmds.CMD_CHAT_INPUT);
+    @assert(s.eq(root.get_str("name").unwrap(), "echo"));
+    let opts = root.get("options").unwrap();
+    @assert(opts.len() == 2);
+    @assert(opts.at(0).unwrap().get_i64("type").unwrap() == cmds.OPT_STRING);
+    @assert(opts.at(0).unwrap().get_bool("required").unwrap());
+    @assert(opts.at(1).unwrap().get_i64("type").unwrap() == cmds.OPT_BOOLEAN);
+}
+
+#test "phase13: parse registered command response"
+proc test_parse_registered(): void {
+    let raw: str = "{\"id\":\"888888\",\"name\":\"ping\",\"description\":\"Replies with pong\"}";
+    mut r: RegisteredCommand = cmds.parse_registered_command(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer r.deinit();
+    @assert(s.eq(r.id.as_str(), "888888"));
+    @assert(s.eq(r.name.as_str(), "ping"));
+}
