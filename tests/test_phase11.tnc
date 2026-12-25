@@ -1,0 +1,57 @@
+//! Phase 11 built-in `#test` suite for tinocord v0.1.0 (Embed builder).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.string as s;
+import ..src.embed as emb;
+import ..src.embed : Embed;
+
+#test "phase11: embed builder serializes valid JSON"
+proc test_embed_json(): void {
+    mut e: Embed = Embed.init();
+    defer e.deinit();
+    e.set_title("tinocord status");
+    e.set_description("Running in pure Tinoc!");
+    e.set_url("https://github.com/tinoc-lang/tinocord");
+    e.set_color(emb.COLOR_BLURPLE);
+    e.set_footer("tinocord v0.1.0");
+    e.set_thumbnail("https://example.com/icon.png");
+    e.add_field("Language", "Tinoc", true);
+    e.add_field("Gateway", "v10", true);
+    @assert(e.field_count() == 2);
+
+    mut raw: String = e.to_json();
+    defer raw.deinit();
+
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root = jp.parse(&mut arena, raw.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    @assert(s.eq(root.get_str("title").unwrap(), "tinocord status"));
+    @assert(root.get_i64("color").unwrap() == 0x5865F2);
+    @assert(s.eq(root.get("footer").unwrap().get_str("text").unwrap(), "tinocord v0.1.0"));
+    @assert(root.get("fields").unwrap().len() == 2);
+}
+
+#test "phase11: build_embed_message_body wraps embeds array"
+proc test_embed_message_body(): void {
+    mut e: Embed = Embed.init();
+    defer e.deinit();
+    e.set_title("Hello");
+    e.set_color(emb.COLOR_GREEN);
+
+    mut body: String = emb.build_embed_message_body("Check this:", &e);
+    defer body.deinit();
+
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root = jp.parse(&mut arena, body.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    @assert(s.eq(root.get_str("content").unwrap(), "Check this:"));
+    @assert(root.get("embeds").unwrap().len() == 1);
+}

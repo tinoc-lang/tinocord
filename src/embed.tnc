@@ -1,0 +1,221 @@
+//! Discord Rich Embed builder (`tinocord.embed`).
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse;
+import .endpoints : SentMessage, path_channel_messages, parse_sent_message;
+
+// Official Discord brand palette colors
+pub const COLOR_BLURPLE: u32 = 0x5865F2;
+pub const COLOR_GREEN: u32 = 0x57F287;
+pub const COLOR_YELLOW: u32 = 0xFEE75C;
+pub const COLOR_FUCHSIA: u32 = 0xEB459E;
+pub const COLOR_RED: u32 = 0xED4245;
+
+/// A single key/value field inside a Discord Embed.
+pub struct EmbedField {
+    pub name: String;
+    pub value: String;
+    pub is_inline: bool;
+}
+
+/// Builder for a Discord API v10 Embed object.
+pub struct Embed {
+    pub title: String;
+    pub description: String;
+    pub url: String;
+    pub color: u32;
+    pub has_color: bool;
+    pub footer_text: String;
+    pub timestamp: String;
+    pub thumbnail_url: String;
+    pub image_url: String;
+    fields: Vec(EmbedField);
+}
+
+pub proc Embed.init(): Embed {
+    return Embed {
+        .title = String.init(),
+        .description = String.init(),
+        .url = String.init(),
+        .color = 0,
+        .has_color = false,
+        .footer_text = String.init(),
+        .timestamp = String.init(),
+        .thumbnail_url = String.init(),
+        .image_url = String.init(),
+        .fields = Vec(EmbedField).init(),
+    };
+}
+
+pub proc (e: &mut Embed) deinit(): void {
+    e.&.title.deinit();
+    e.&.description.deinit();
+    e.&.url.deinit();
+    e.&.footer_text.deinit();
+    e.&.timestamp.deinit();
+    e.&.thumbnail_url.deinit();
+    e.&.image_url.deinit();
+    mut i: usize = 0;
+    let n: usize = e.&.fields.len();
+    let sl = e.&.fields.as_mut_slice();
+    while i < n {
+        sl[i].name.deinit();
+        sl[i].value.deinit();
+        i = i + 1;
+    }
+    e.&.fields.deinit();
+}
+
+pub proc (e: &mut Embed) set_title(text: str): void {
+    e.&.title.clear();
+    e.&.title.push_str(text);
+}
+
+pub proc (e: &mut Embed) set_description(text: str): void {
+    e.&.description.clear();
+    e.&.description.push_str(text);
+}
+
+pub proc (e: &mut Embed) set_url(u: str): void {
+    e.&.url.clear();
+    e.&.url.push_str(u);
+}
+
+pub proc (e: &mut Embed) set_color(rgb: u32): void {
+    e.&.color = rgb;
+    e.&.has_color = true;
+}
+
+pub proc (e: &mut Embed) set_footer(text: str): void {
+    e.&.footer_text.clear();
+    e.&.footer_text.push_str(text);
+}
+
+pub proc (e: &mut Embed) set_timestamp(iso8601: str): void {
+    e.&.timestamp.clear();
+    e.&.timestamp.push_str(iso8601);
+}
+
+pub proc (e: &mut Embed) set_thumbnail(u: str): void {
+    e.&.thumbnail_url.clear();
+    e.&.thumbnail_url.push_str(u);
+}
+
+pub proc (e: &mut Embed) set_image(u: str): void {
+    e.&.image_url.clear();
+    e.&.image_url.push_str(u);
+}
+
+pub proc (e: &mut Embed) add_field(name: str, value: str, is_inline: bool): void {
+    e.&.fields.push(EmbedField {
+        .name = String.from_str(name),
+        .value = String.from_str(value),
+        .is_inline = is_inline,
+    });
+}
+
+pub proc (e: &Embed) field_count(): usize {
+    return e.&.fields.len();
+}
+
+/// Writes the Embed JSON object into `w`.
+pub proc (e: &Embed) write_json(w: &mut jw.JsonWriter): void {
+    w.&.begin_object();
+    if e.&.title.len() > 0 {
+        w.&.field_str("title", e.&.title.as_str());
+    }
+    if e.&.description.len() > 0 {
+        w.&.field_str("description", e.&.description.as_str());
+    }
+    if e.&.url.len() > 0 {
+        w.&.field_str("url", e.&.url.as_str());
+    }
+    if e.&.has_color {
+        w.&.field_u64("color", @cast(u64, e.&.color));
+    }
+    if e.&.timestamp.len() > 0 {
+        w.&.field_str("timestamp", e.&.timestamp.as_str());
+    }
+    if e.&.footer_text.len() > 0 {
+        w.&.key("footer");
+        w.&.begin_object();
+        w.&.field_str("text", e.&.footer_text.as_str());
+        w.&.end_object();
+    }
+    if e.&.thumbnail_url.len() > 0 {
+        w.&.key("thumbnail");
+        w.&.begin_object();
+        w.&.field_str("url", e.&.thumbnail_url.as_str());
+        w.&.end_object();
+    }
+    if e.&.image_url.len() > 0 {
+        w.&.key("image");
+        w.&.begin_object();
+        w.&.field_str("url", e.&.image_url.as_str());
+        w.&.end_object();
+    }
+    if e.&.fields.len() > 0 {
+        w.&.key("fields");
+        w.&.begin_array();
+        mut i: usize = 0;
+        let n: usize = e.&.fields.len();
+        while i < n {
+            let f: EmbedField = e.&.fields.at(i);
+            w.&.begin_object();
+            w.&.field_str("name", f.name.as_str());
+            w.&.field_str("value", f.value.as_str());
+            w.&.field_bool("inline", f.is_inline);
+            w.&.end_object();
+            i = i + 1;
+        }
+        w.&.end_array();
+    }
+    w.&.end_object();
+}
+
+/// Serializes the Embed to a standalone JSON string.
+pub proc (e: &Embed) to_json(): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    e.&.write_json(&mut w);
+    return String.from_str(w.as_str());
+}
+
+/// Builds a `POST /channels/{id}/messages` JSON body containing optional `content` and 1 embed.
+pub proc build_embed_message_body(content: str, embed: &Embed): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    w.key("embeds");
+    w.begin_array();
+    embed.&.write_json(&mut w);
+    w.end_array();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Sends a message with a rich embed to `channel_id`.
+pub proc send_embed(c: RestClient, channel_id: str, content: str, embed: &Embed): DiscordErr!SentMessage {
+    mut path: String = path_channel_messages(channel_id);
+    defer path.deinit();
+    mut body: String = build_embed_message_body(content, embed);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if resp.status == 429 {
+        return DiscordErr.RateLimited;
+    }
+    if resp.status == 401 {
+        return DiscordErr.InvalidToken;
+    }
+    if !resp.is_ok() {
+        return DiscordErr.HttpError;
+    }
+    return parse_sent_message(resp.body.as_str());
+}

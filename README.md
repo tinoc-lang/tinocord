@@ -2,7 +2,7 @@
 
 Discord API v10 and Bot library for [Tinoc](https://github.com/tinoc-lang).
 
-Status: **v0.1.0 — Phase 10 of 15 complete.**
+Status: **v0.1.0 — Phase 11 of 15 complete.**
 
 ## Requirements
 
@@ -16,7 +16,7 @@ tinoc check src/mod.tnc
 tinoc test --all
 ```
 
-## Run the Live Auto-Replying Bot
+## Run the Live Auto-Replying Bot (Verified!)
 
 Copy `token.txt.example` to `token.txt` (gitignored), enable **Message Content Intent** in the Discord Developer Portal, then run:
 
@@ -37,8 +37,8 @@ Commands: `!ping`, `!echo hello`, `!react`.
 - [x] **Phase 7:** Gateway payloads & opcodes (`Hello`, `Identify`, `Heartbeat`, `Dispatch`, `Reconnect`, `Resume`)
 - [x] **Phase 8:** Heartbeat loop, sequence tracking & session resume
 - [x] **Phase 9:** Typed event parser (`READY`, `MESSAGE_*`, `REACTION_*`, `GUILD_CREATE`)
-- [x] **Phase 10:** High-level Bot client + live `examples/ping_bot.tnc`
-- [ ] **Phase 11:** Embed builder
+- [x] **Phase 10:** High-level Bot client + live `examples/ping_bot.tnc` ✅
+- [x] **Phase 11:** Rich Embed builder (`Embed`, fields, colors, `send_embed`)
 - [ ] **Phase 12:** Message components (buttons, action rows, select menus)
 - [ ] **Phase 13:** Slash command registration (global & guild)
 - [ ] **Phase 14:** `INTERACTION_CREATE` handling & responses
