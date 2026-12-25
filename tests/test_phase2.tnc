@@ -1,0 +1,24 @@
+//! Phase 2 tests for tinocord v0.1.0 (OpenSSL TLS stream wrapper).
+
+import std.io;
+import ..src.tls : TlsStream, openssl_self_test;
+
+proc check_invalid_connect(): bool {
+    let _ = TlsStream.connect("", 443) catch {
+        return true;
+    };
+    return false;
+}
+
+pub proc main(): i32 {
+    // 1. OpenSSL runtime init/ctx/verify paths/free sanity check
+    @assert(openssl_self_test());
+    io.println("OK: OpenSSL TLS_client_method + SSL_CTX created and freed");
+
+    // 2. Config validation before connecting
+    @assert(check_invalid_connect());
+    io.println("OK: empty host rejected cleanly");
+
+    io.println("PASS: all tinocord v0.1 Phase 2 unit tests passed!");
+    return 0;
+}

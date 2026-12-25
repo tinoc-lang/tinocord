@@ -2,19 +2,25 @@
 
 Discord API v10 and Bot library for [Tinoc](https://github.com/tinoc-lang).
 
-Status: **v0.1.0 — Phase 1 of 15 complete.**
+Status: **v0.1.0 — Phase 2 of 15 complete.**
+
+## Requirements
+
+- Tinoc compiler installed (`tinoc --version`)
+- OpenSSL headers and libraries (on Termux: `pkg install openssl`)
 
 ## Quick Test
 
 ```bash
-export TINOC_STD=~/tinoc_project/tinoc_compiler/std
-~/tinoc_project/tinoc_compiler/out/tinoc run tests/test_phase1.tnc
+tinoc check src/mod.tnc
+tinoc run tests/test_phase1.tnc
+tinoc run tests/test_phase2.tnc
 ```
 
 ## 15-Phase Roadmap (v0.1)
 
 - [x] **Phase 1:** Repo scaffold (`tinoc.tncc`), core errors, `Snowflake`, `Intents`, `DiscordConfig`, unit tests
-- [ ] **Phase 2:** TLS stream wrapper (OpenSSL `extern` over `std.net.tcp`)
+- [x] **Phase 2:** TLS stream wrapper (OpenSSL `extern` over `std.net.tcp`)
 - [ ] **Phase 3:** HTTPS REST client for `discord.com/api/v10`
 - [ ] **Phase 4:** Rate-limit bucket handler (`X-RateLimit-*` & `429 retry_after`)
 - [ ] **Phase 5:** Core REST endpoints (`@me`, `/gateway/bot`, send/edit/delete message, reactions)

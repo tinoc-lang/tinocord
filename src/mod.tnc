@@ -1,7 +1,8 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 1: Core types, Snowflakes, Intents, Config).
+//! Version: 0.1.0 (Phase 2: Core types + OpenSSL TLS stream wrapper).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
 pub import .intents : Intents;
 pub import .config : DiscordConfig, VERSION, API_VERSION, API_HOST, API_BASE_PATH, GATEWAY_HOST, USER_AGENT, validate_token, build_auth_header;
+pub import .tls : TlsStream, openssl_self_test;

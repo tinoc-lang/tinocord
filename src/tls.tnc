@@ -1,0 +1,246 @@
+//! OpenSSL TLS client stream wrapper over `std.net.tcp.TcpStream` (`tinocord.tls`).
+//!
+//! Uses system OpenSSL (`-lssl -lcrypto`) declared in `tinoc.tncc`.
+//! On Termux: `pkg install openssl`.
+
+import std.mem : Arena, kb;
+import std.net.tcp : TcpStream;
+import std.string as s;
+import .error : DiscordErr;
+
+// OpenSSL constants (stable across OpenSSL 1.1 / 3.x)
+const SSL_VERIFY_NONE: i32 = 0;
+const SSL_VERIFY_PEER: i32 = 1;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = 55;
+const TLSEXT_NAMETYPE_HOST_NAME: i64 = 0;
+const SSL_ERROR_ZERO_RETURN: i32 = 6;
+const SSL_ERROR_WANT_READ: i32 = 2;
+const SSL_ERROR_WANT_WRITE: i32 = 3;
+
+extern <openssl/ssl.h> {
+    #cname "TLS_client_method"
+    proc c_tls_client_method(): *void;
+    #cname "SSL_CTX_new"
+    proc c_ssl_ctx_new(method: *void): *mut void;
+    #cname "SSL_CTX_free"
+    proc c_ssl_ctx_free(ctx: *mut void): void;
+    #cname "SSL_CTX_set_default_verify_paths"
+    proc c_ssl_ctx_set_default_verify_paths(ctx: *mut void): i32;
+    #cname "SSL_CTX_set_verify"
+    proc c_ssl_ctx_set_verify(ctx: *mut void, mode: i32, cb: *void): void;
+    #cname "SSL_new"
+    proc c_ssl_new(ctx: *mut void): *mut void;
+    #cname "SSL_free"
+    proc c_ssl_free(ssl: *mut void): void;
+    #cname "SSL_set_fd"
+    proc c_ssl_set_fd(ssl: *mut void, fd: i32): i32;
+    #cname "SSL_connect"
+    proc c_ssl_connect(ssl: *mut void): i32;
+    #cname "SSL_shutdown"
+    proc c_ssl_shutdown(ssl: *mut void): i32;
+    #cname "SSL_read"
+    proc c_ssl_read(ssl: *mut void, buf: *mut void, num: i32): i32;
+    #cname "SSL_write"
+    proc c_ssl_write(ssl: *mut void, buf: *void, num: i32): i32;
+    #cname "SSL_get_error"
+    proc c_ssl_get_error(ssl: *void, ret: i32): i32;
+    #cname "SSL_ctrl"
+    proc c_ssl_ctrl(ssl: *mut void, cmd: i32, larg: i64, parg: *void): i64;
+    #cname "SSL_set1_host"
+    proc c_ssl_set1_host(ssl: *mut void, hostname: *u8): i32;
+}
+
+/// Encrypted TLS client stream backed by OpenSSL over a POSIX IPv4 `TcpStream`.
+pub struct TlsStream {
+    pub tcp: TcpStream;
+    ctx: *mut void;
+    ssl: *mut void;
+    open: bool;
+}
+
+proc connect_internal(host: str, port: u16, verify_peer: bool): DiscordErr!TlsStream {
+    if host.len == 0 or port == 0 {
+        return DiscordErr.InvalidConfig;
+    }
+
+    mut tcp: TcpStream = TcpStream.connect(host, port) catch {
+        return DiscordErr.IoError;
+    };
+
+    let method: *void = c_tls_client_method();
+    if method == nullptr {
+        tcp.close();
+        return DiscordErr.TlsError;
+    }
+
+    let ctx: *mut void = c_ssl_ctx_new(method);
+    if ctx == nullptr {
+        tcp.close();
+        return DiscordErr.TlsError;
+    }
+
+    if verify_peer {
+        let _ = c_ssl_ctx_set_default_verify_paths(ctx);
+        c_ssl_ctx_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    } else {
+        c_ssl_ctx_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    }
+
+    let ssl: *mut void = c_ssl_new(ctx);
+    if ssl == nullptr {
+        c_ssl_ctx_free(ctx);
+        tcp.close();
+        return DiscordErr.TlsError;
+    }
+
+    // Null-terminated hostname for SNI and certificate hostname check
+    mut arena: Arena = Arena.create(kb(1));
+    defer arena.destroy();
+    let c_host: [*]u8 = s.to_cstr(&mut arena, host);
+
+    let sni_ok: i64 = c_ssl_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_HOST_NAME, @cast(*void, c_host));
+    if sni_ok != 1 {
+        c_ssl_free(ssl);
+        c_ssl_ctx_free(ctx);
+        tcp.close();
+        return DiscordErr.TlsError;
+    }
+
+    if verify_peer {
+        let host_ok: i32 = c_ssl_set1_host(ssl, @cast(*u8, c_host));
+        if host_ok != 1 {
+            c_ssl_free(ssl);
+            c_ssl_ctx_free(ctx);
+            tcp.close();
+            return DiscordErr.TlsError;
+        }
+    }
+
+    if c_ssl_set_fd(ssl, tcp.fd) != 1 {
+        c_ssl_free(ssl);
+        c_ssl_ctx_free(ctx);
+        tcp.close();
+        return DiscordErr.TlsError;
+    }
+
+    if c_ssl_connect(ssl) != 1 {
+        c_ssl_free(ssl);
+        c_ssl_ctx_free(ctx);
+        tcp.close();
+        return DiscordErr.TlsError;
+    }
+
+    return TlsStream {
+        .tcp = tcp,
+        .ctx = ctx,
+        .ssl = ssl,
+        .open = true,
+    };
+}
+
+/// Connects to `host:port` over TLS with full certificate + hostname verification.
+pub proc TlsStream.connect(host: str, port: u16): DiscordErr!TlsStream {
+    return connect_internal(host, port, true);
+}
+
+/// Connects to `host:port` over TLS without certificate verification (local testing only).
+pub proc TlsStream.connect_insecure(host: str, port: u16): DiscordErr!TlsStream {
+    return connect_internal(host, port, false);
+}
+
+/// Reads up to `buf.len` decrypted bytes. Returns 0 on clean EOF.
+pub proc (t: &mut TlsStream) read(buf: []mut u8): DiscordErr!usize {
+    if !t.&.open or t.&.ssl == nullptr {
+        return DiscordErr.TlsError;
+    }
+    if buf.len == 0 {
+        return 0;
+    }
+    let n: i32 = c_ssl_read(t.&.ssl, @cast(*mut void, buf.ptr), @cast(i32, buf.len));
+    if n > 0 {
+        return @cast(usize, n);
+    }
+    let err: i32 = c_ssl_get_error(t.&.ssl, n);
+    if err == SSL_ERROR_ZERO_RETURN {
+        return 0;
+    }
+    if err == SSL_ERROR_WANT_READ or err == SSL_ERROR_WANT_WRITE {
+        return 0;
+    }
+    return DiscordErr.TlsError;
+}
+
+/// Writes up to `data.len` plaintext bytes over TLS.
+pub proc (t: &mut TlsStream) write(data: []u8): DiscordErr!usize {
+    if !t.&.open or t.&.ssl == nullptr {
+        return DiscordErr.TlsError;
+    }
+    if data.len == 0 {
+        return 0;
+    }
+    let n: i32 = c_ssl_write(t.&.ssl, @cast(*void, data.ptr), @cast(i32, data.len));
+    if n > 0 {
+        return @cast(usize, n);
+    }
+    return DiscordErr.TlsError;
+}
+
+/// Writes all bytes in `data` over TLS, looping until complete.
+pub proc (t: &mut TlsStream) write_all(data: []u8): DiscordErr!void {
+    mut sent: usize = 0;
+    while sent < data.len {
+        let n: usize = try t.&.write(data[sent..data.len]);
+        if n == 0 {
+            return DiscordErr.TlsError;
+        }
+        sent = sent + n;
+    }
+    return;
+}
+
+/// Writes a UTF-8 string over TLS.
+pub proc (t: &mut TlsStream) write_str(text: str): DiscordErr!void {
+    if text.len == 0 { return; }
+    return t.&.write_all(text.ptr[0..text.len]);
+}
+
+/// Sets socket read timeout in milliseconds.
+pub proc (t: &mut TlsStream) set_read_timeout_ms(ms: u64): void {
+    t.&.tcp.set_read_timeout_ms(ms) catch {};
+}
+
+/// Cleanly closes the TLS session and underlying TCP socket. Safe to call multiple times.
+pub proc (t: &mut TlsStream) close(): void {
+    if t.&.ssl != nullptr {
+        let _ = c_ssl_shutdown(t.&.ssl);
+        c_ssl_free(t.&.ssl);
+        t.&.ssl = nullptr;
+    }
+    if t.&.ctx != nullptr {
+        c_ssl_ctx_free(t.&.ctx);
+        t.&.ctx = nullptr;
+    }
+    if t.&.open {
+        t.&.tcp.close();
+        t.&.open = false;
+    }
+}
+
+pub proc (t: &TlsStream) is_open(): bool {
+    return t.&.open;
+}
+
+/// Quick check that OpenSSL can allocate and free a client TLS context.
+pub proc openssl_self_test(): bool {
+    let method: *void = c_tls_client_method();
+    if method == nullptr {
+        return false;
+    }
+    let ctx: *mut void = c_ssl_ctx_new(method);
+    if ctx == nullptr {
+        return false;
+    }
+    let _ = c_ssl_ctx_set_default_verify_paths(ctx);
+    c_ssl_ctx_free(ctx);
+    return true;
+}

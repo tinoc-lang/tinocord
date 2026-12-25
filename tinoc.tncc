@@ -13,7 +13,7 @@
     build: {
         c_std: "c11",             // "c11" (default, tcc/clang/gcc) | "c23"
         out_dir: "tinoc-out",     // compiled binaries go here
-        links: [],                // native C libs, e.g. ["m", "pthread"]
+        links: ["ssl", "crypto"], // OpenSSL for HTTPS REST & WSS Gateway
         c_flags: [],              // extra flags passed to the C compiler
     },
 
