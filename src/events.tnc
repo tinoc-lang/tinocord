@@ -16,6 +16,7 @@ pub enum EventKind {
     MessageDelete,
     MessageReactionAdd,
     GuildCreate,
+    InteractionCreate,
 }
 
 pub proc parse_event_kind(event_name: str): EventKind {
@@ -25,6 +26,7 @@ pub proc parse_event_kind(event_name: str): EventKind {
     if s.eq(event_name, "MESSAGE_DELETE") { return .MessageDelete; }
     if s.eq(event_name, "MESSAGE_REACTION_ADD") { return .MessageReactionAdd; }
     if s.eq(event_name, "GUILD_CREATE") { return .GuildCreate; }
+    if s.eq(event_name, "INTERACTION_CREATE") { return .InteractionCreate; }
     return .Unknown;
 }
 

@@ -15,6 +15,8 @@ import .gateway_session as gw_sess;
 import .gateway_session : GatewaySession, GatewayAction;
 import .events as ev;
 import .events : EventKind, MessageEvent;
+import .interactions as ix;
+import .interactions : InteractionEvent;
 
 const POLLIN: i16 = 1;
 
@@ -98,9 +100,13 @@ proc send_heartbeat_now(ws: &mut WsClient, sess: &mut GatewaySession, t_ms: u64)
     return;
 }
 
-/// Runs a single Gateway WebSocket connection until disconnect or `stop()`.
-pub proc (b: &mut BotClient) run_once(
+proc noop_interaction(_rest: RestClient, _interaction: &InteractionEvent): void {
+}
+
+/// Runs a single Gateway WebSocket connection dispatching both messages and interactions.
+pub proc (b: &mut BotClient) run_once_with_interactions(
     on_message: proc(rest: RestClient, msg: &MessageEvent): void,
+    on_interaction: proc(rest: RestClient, interaction: &InteractionEvent): void,
 ): DiscordErr!void {
     try b.&.cfg.validate();
 
@@ -209,20 +215,34 @@ pub proc (b: &mut BotClient) run_once(
                 if !msg.author_is_bot {
                     on_message(b.&.rest, &msg);
                 }
+            } else if kind == EventKind.InteractionCreate {
+                mut interaction: InteractionEvent = ix.parse_interaction(pkt.raw_json.as_str()) catch {
+                    continue;
+                };
+                defer interaction.deinit();
+                on_interaction(b.&.rest, &interaction);
             }
         }
     }
     return;
 }
 
-/// Runs the bot continuously with automatic reconnect and resume.
-/// Stops immediately on fatal Discord close codes (4004, 4010-4014).
-pub proc (b: &mut BotClient) run(
+/// Runs a single Gateway WebSocket connection until disconnect or `stop()`.
+pub proc (b: &mut BotClient) run_once(
     on_message: proc(rest: RestClient, msg: &MessageEvent): void,
+): DiscordErr!void {
+    return b.&.run_once_with_interactions(on_message, noop_interaction);
+}
+
+/// Runs the bot continuously with automatic reconnect and resume (messages + interactions).
+/// Stops immediately on fatal Discord close codes (4004, 4010-4014).
+pub proc (b: &mut BotClient) run_with_interactions(
+    on_message: proc(rest: RestClient, msg: &MessageEvent): void,
+    on_interaction: proc(rest: RestClient, interaction: &InteractionEvent): void,
 ): void {
     b.&.running = true;
     while b.&.running {
-        b.&.run_once(on_message) catch {
+        b.&.run_once_with_interactions(on_message, on_interaction) catch {
             if !b.&.running {
                 break;
             }
@@ -230,4 +250,12 @@ pub proc (b: &mut BotClient) run(
             time.sleep_ms(5000);
         };
     }
+}
+
+/// Runs the bot continuously with automatic reconnect and resume.
+/// Stops immediately on fatal Discord close codes (4004, 4010-4014).
+pub proc (b: &mut BotClient) run(
+    on_message: proc(rest: RestClient, msg: &MessageEvent): void,
+): void {
+    b.&.run_with_interactions(on_message, noop_interaction);
 }

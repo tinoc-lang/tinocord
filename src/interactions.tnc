@@ -1,0 +1,462 @@
+//! Discord API v10 `INTERACTION_CREATE` parser and response helpers (`tinocord.interactions`).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import std.string as s;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse;
+import .embed : Embed;
+
+// Interaction types
+pub const INTERACTION_PING: i64 = 1;
+pub const INTERACTION_APPLICATION_COMMAND: i64 = 2;
+pub const INTERACTION_MESSAGE_COMPONENT: i64 = 3;
+pub const INTERACTION_AUTOCOMPLETE: i64 = 4;
+pub const INTERACTION_MODAL_SUBMIT: i64 = 5;
+
+// Interaction callback response types
+pub const CALLBACK_PONG: i64 = 1;
+pub const CALLBACK_CHANNEL_MESSAGE: i64 = 4;
+pub const CALLBACK_DEFERRED_CHANNEL_MESSAGE: i64 = 5;
+pub const CALLBACK_DEFERRED_UPDATE_MESSAGE: i64 = 6;
+pub const CALLBACK_UPDATE_MESSAGE: i64 = 7;
+
+// Message flags
+pub const FLAG_EPHEMERAL: i64 = 64;
+
+/// A single option passed to a slash command interaction.
+pub struct InteractionOption {
+    pub name: String;
+    pub value: String;
+    pub opt_type: i64;
+}
+
+/// Parsed Discord `INTERACTION_CREATE` event (slash commands, buttons, select menus).
+pub struct InteractionEvent {
+    pub id: String;
+    pub application_id: String;
+    pub interaction_type: i64;
+    pub token: String;
+    pub guild_id: String;
+    pub channel_id: String;
+    pub user_id: String;
+    pub username: String;
+    pub command_name: String;
+    pub custom_id: String;
+    pub component_type: i64;
+    options: Vec(InteractionOption);
+    values: Vec(String);
+}
+
+pub proc (e: &mut InteractionEvent) deinit(): void {
+    e.&.id.deinit();
+    e.&.application_id.deinit();
+    e.&.token.deinit();
+    e.&.guild_id.deinit();
+    e.&.channel_id.deinit();
+    e.&.user_id.deinit();
+    e.&.username.deinit();
+    e.&.command_name.deinit();
+    e.&.custom_id.deinit();
+
+    mut i: usize = 0;
+    let n_opts: usize = e.&.options.len();
+    let opt_sl = e.&.options.as_mut_slice();
+    while i < n_opts {
+        opt_sl[i].name.deinit();
+        opt_sl[i].value.deinit();
+        i = i + 1;
+    }
+    e.&.options.deinit();
+
+    mut j: usize = 0;
+    let n_vals: usize = e.&.values.len();
+    let val_sl = e.&.values.as_mut_slice();
+    while j < n_vals {
+        val_sl[j].deinit();
+        j = j + 1;
+    }
+    e.&.values.deinit();
+}
+
+pub proc (e: &InteractionEvent) is_command(): bool {
+    return e.&.interaction_type == INTERACTION_APPLICATION_COMMAND;
+}
+
+pub proc (e: &InteractionEvent) is_component(): bool {
+    return e.&.interaction_type == INTERACTION_MESSAGE_COMPONENT;
+}
+
+pub proc (e: &InteractionEvent) option_count(): usize {
+    return e.&.options.len();
+}
+
+/// Returns the string value of the named slash command option, or `""` if missing.
+pub proc (e: &InteractionEvent) get_option(name: str): str {
+    mut i: usize = 0;
+    let n: usize = e.&.options.len();
+    let sl = e.&.options.as_slice();
+    while i < n {
+        if s.eq(sl[i].name.as_str(), name) {
+            return sl[i].value.as_str();
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub proc (e: &InteractionEvent) value_count(): usize {
+    return e.&.values.len();
+}
+
+/// Returns the selected value at `idx` (for select menus), or `""` if out of range.
+pub proc (e: &InteractionEvent) get_value(idx: usize): str {
+    if idx >= e.&.values.len() {
+        return "";
+    }
+    let sl = e.&.values.as_slice();
+    return sl[idx].as_str();
+}
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+proc opt_i64(obj: jv.JsonValue, key: str): i64 {
+    let v = obj.get_i64(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return 0;
+}
+
+proc i64_to_string(n: i64): String {
+    if n == 0 {
+        return String.from_str("0");
+    }
+    mut neg: bool = false;
+    mut mag: u64 = 0;
+    if n < 0 {
+        neg = true;
+        mag = @cast(u64, -(n + 1)) + 1;
+    } else {
+        mag = @cast(u64, n);
+    }
+    mut digits: [32]u8 = [0; 32];
+    mut len: usize = 0;
+    while mag > 0 and len < 32 {
+        digits[len] = @cast(u8, 48 + (mag % 10));
+        mag = mag / 10;
+        len = len + 1;
+    }
+    mut out: String = String.init();
+    if neg {
+        out.push_byte(45); // '-'
+    }
+    while len > 0 {
+        len = len - 1;
+        out.push_byte(digits[len]);
+    }
+    return out;
+}
+
+proc json_value_to_string(val: jv.JsonValue): String {
+    if val.kind == jv.JsonKind.Str {
+        return String.from_str(val.str_val);
+    }
+    if val.kind == jv.JsonKind.Int {
+        return i64_to_string(val.int_val);
+    }
+    if val.kind == jv.JsonKind.Bool {
+        if val.bool_val {
+            return String.from_str("true");
+        }
+        return String.from_str("false");
+    }
+    return String.init();
+}
+
+/// Parses a Gateway `INTERACTION_CREATE` dispatch payload into `InteractionEvent`.
+pub proc parse_interaction(raw_json: str): DiscordErr!InteractionEvent {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, raw_json) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    let d_opt = root.get("d");
+    if d_opt.is_none() {
+        return DiscordErr.JsonError;
+    }
+    let d: jv.JsonValue = d_opt.unwrap();
+    if !d.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    // Extract user from member.user (guild) or top-level user (DM).
+    mut uid: str = "";
+    mut uname: str = "";
+    let mem_opt = d.get("member");
+    if mem_opt.is_some() and mem_opt.unwrap().is_object() {
+        let m: jv.JsonValue = mem_opt.unwrap();
+        let mu_opt = m.get("user");
+        if mu_opt.is_some() and mu_opt.unwrap().is_object() {
+            let u: jv.JsonValue = mu_opt.unwrap();
+            uid = opt_str(u, "id");
+            uname = opt_str(u, "username");
+        }
+    }
+    if uid.len == 0 {
+        let u_opt = d.get("user");
+        if u_opt.is_some() and u_opt.unwrap().is_object() {
+            let u: jv.JsonValue = u_opt.unwrap();
+            uid = opt_str(u, "id");
+            uname = opt_str(u, "username");
+        }
+    }
+
+    mut cmd_name: str = "";
+    mut cid: str = "";
+    mut ctype: i64 = 0;
+    mut opts: Vec(InteractionOption) = Vec(InteractionOption).init();
+    mut vals: Vec(String) = Vec(String).init();
+
+    let data_opt = d.get("data");
+    if data_opt.is_some() and data_opt.unwrap().is_object() {
+        let data: jv.JsonValue = data_opt.unwrap();
+        cmd_name = opt_str(data, "name");
+        cid = opt_str(data, "custom_id");
+        ctype = opt_i64(data, "component_type");
+
+        let opts_opt = data.get("options");
+        if opts_opt.is_some() and opts_opt.unwrap().kind == jv.JsonKind.Array {
+            let items: []jv.JsonValue = opts_opt.unwrap().items;
+            mut i: usize = 0;
+            while i < items.len {
+                let item: jv.JsonValue = items[i];
+                if item.is_object() {
+                    let oname: str = opt_str(item, "name");
+                    let otype: i64 = opt_i64(item, "type");
+                    mut oval: String = String.init();
+                    let ov_opt = item.get("value");
+                    if ov_opt.is_some() {
+                        oval.deinit();
+                        oval = json_value_to_string(ov_opt.unwrap());
+                    }
+                    opts.push(InteractionOption {
+                        .name = String.from_str(oname),
+                        .value = oval,
+                        .opt_type = otype,
+                    });
+                }
+                i = i + 1;
+            }
+        }
+
+        let vals_opt = data.get("values");
+        if vals_opt.is_some() and vals_opt.unwrap().kind == jv.JsonKind.Array {
+            let vitems: []jv.JsonValue = vals_opt.unwrap().items;
+            mut j: usize = 0;
+            while j < vitems.len {
+                if vitems[j].kind == jv.JsonKind.Str {
+                    vals.push(String.from_str(vitems[j].str_val));
+                }
+                j = j + 1;
+            }
+        }
+    }
+
+    return InteractionEvent {
+        .id = String.from_str(opt_str(d, "id")),
+        .application_id = String.from_str(opt_str(d, "application_id")),
+        .interaction_type = opt_i64(d, "type"),
+        .token = String.from_str(opt_str(d, "token")),
+        .guild_id = String.from_str(opt_str(d, "guild_id")),
+        .channel_id = String.from_str(opt_str(d, "channel_id")),
+        .user_id = String.from_str(uid),
+        .username = String.from_str(uname),
+        .command_name = String.from_str(cmd_name),
+        .custom_id = String.from_str(cid),
+        .component_type = ctype,
+        .options = opts,
+        .values = vals,
+    };
+}
+
+// === Endpoint Path Builders ===
+
+pub proc path_interaction_callback(interaction_id: str, interaction_token: str): String {
+    mut p: String = String.from_str("/interactions/");
+    p.push_str(interaction_id);
+    p.push_byte(47); // '/'
+    p.push_str(interaction_token);
+    p.push_str("/callback");
+    return p;
+}
+
+pub proc path_original_response(app_id: str, interaction_token: str): String {
+    mut p: String = String.from_str("/webhooks/");
+    p.push_str(app_id);
+    p.push_byte(47); // '/'
+    p.push_str(interaction_token);
+    p.push_str("/messages/@original");
+    return p;
+}
+
+pub proc path_followup_message(app_id: str, interaction_token: str): String {
+    mut p: String = String.from_str("/webhooks/");
+    p.push_str(app_id);
+    p.push_byte(47); // '/'
+    p.push_str(interaction_token);
+    return p;
+}
+
+// === Response Payload Builders ===
+
+pub proc build_reply_body(content: str, ephemeral: bool): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("type", CALLBACK_CHANNEL_MESSAGE);
+    w.key("data");
+    w.begin_object();
+    w.field_str("content", content);
+    if ephemeral {
+        w.field_i64("flags", FLAG_EPHEMERAL);
+    }
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_defer_body(ephemeral: bool): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("type", CALLBACK_DEFERRED_CHANNEL_MESSAGE);
+    if ephemeral {
+        w.key("data");
+        w.begin_object();
+        w.field_i64("flags", FLAG_EPHEMERAL);
+        w.end_object();
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_embed_reply_body(content: str, embed: &Embed, ephemeral: bool): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("type", CALLBACK_CHANNEL_MESSAGE);
+    w.key("data");
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    w.key("embeds");
+    w.begin_array();
+    embed.&.write_json(&mut w);
+    w.end_array();
+    if ephemeral {
+        w.field_i64("flags", FLAG_EPHEMERAL);
+    }
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_update_body(content: str): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("type", CALLBACK_UPDATE_MESSAGE);
+    w.key("data");
+    w.begin_object();
+    w.field_str("content", content);
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Live REST Response Helpers ===
+
+proc check_status(status: u16): DiscordErr!void {
+    if status == 429 { return DiscordErr.RateLimited; }
+    if status == 401 { return DiscordErr.InvalidToken; }
+    if status < 200 or status >= 300 { return DiscordErr.HttpError; }
+    return;
+}
+
+/// Replies immediately to an interaction with a message (optionally ephemeral).
+pub proc reply_interaction(c: RestClient, interaction: &InteractionEvent, content: str, ephemeral: bool): DiscordErr!void {
+    mut path: String = path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_reply_body(content, ephemeral);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}
+
+/// Acknowledges an interaction with a "Bot is thinking..." state (optionally ephemeral).
+pub proc defer_interaction(c: RestClient, interaction: &InteractionEvent, ephemeral: bool): DiscordErr!void {
+    mut path: String = path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_defer_body(ephemeral);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}
+
+/// Replies to an interaction with a rich embed (and optional text / ephemeral flag).
+pub proc reply_interaction_embed(c: RestClient, interaction: &InteractionEvent, content: str, embed: &Embed, ephemeral: bool): DiscordErr!void {
+    mut path: String = path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_embed_reply_body(content, embed, ephemeral);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}
+
+/// Updates the parent message of a button or select menu interaction.
+pub proc update_interaction_message(c: RestClient, interaction: &InteractionEvent, content: str): DiscordErr!void {
+    mut path: String = path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_update_body(content);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}
+
+/// Edits the original interaction response (typically after `defer_interaction`).
+pub proc edit_original_response(c: RestClient, interaction: &InteractionEvent, content: str): DiscordErr!void {
+    mut path: String = path_original_response(interaction.&.application_id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("content", content);
+    w.end_object();
+    mut resp: HttpResponse = try c.patch(path.as_str(), w.as_str());
+    defer resp.deinit();
+    try check_status(resp.status);
+    return;
+}
