@@ -1,0 +1,264 @@
+//! Discord REST rate-limit bucket tracker (`tinocord.ratelimit`).
+//!
+//! Tracks `X-RateLimit-*` headers and `429 Too Many Requests` retry delays
+//! per route key and globally so your bot stays within Discord limits.
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.string as s;
+import .rest : HttpResponse;
+
+/// Parsed rate-limit metadata from a single Discord HTTP response.
+pub struct RateLimitInfo {
+    pub bucket: String;
+    pub limit: i64;
+    pub remaining: i64;
+    pub reset_after_ms: u64;
+    pub retry_after_ms: u64;
+    pub is_global: bool;
+    pub has_headers: bool;
+}
+
+pub proc (info: &mut RateLimitInfo) deinit(): void {
+    info.&.bucket.deinit();
+}
+
+/// Parses a decimal seconds string (e.g. `"1.5"`, `"0.250"`, `"2"`) into milliseconds.
+pub proc parse_seconds_to_ms(text: str): u64 {
+    let trimmed: str = s.trim(text);
+    if trimmed.len == 0 {
+        return 0;
+    }
+
+    mut whole: u64 = 0;
+    mut frac_ms: u64 = 0;
+    mut frac_digits: u32 = 0;
+    mut seen_dot: bool = false;
+    mut i: usize = 0;
+
+    while i < trimmed.len {
+        let ch: u8 = trimmed[i];
+        if ch == 46 { // '.'
+            if seen_dot {
+                break;
+            }
+            seen_dot = true;
+        } else if ch >= 48 and ch <= 57 {
+            let d: u64 = @cast(u64, ch - 48);
+            if !seen_dot {
+                whole = whole * 10 + d;
+            } else if frac_digits < 3 {
+                frac_ms = frac_ms * 10 + d;
+                frac_digits = frac_digits + 1;
+            } else if frac_digits == 3 and d > 0 {
+                // Round up any sub-millisecond remainder by 1 ms
+                frac_ms = frac_ms + 1;
+                frac_digits = frac_digits + 1;
+            }
+        } else {
+            break;
+        }
+        i = i + 1;
+    }
+
+    while frac_digits < 3 {
+        frac_ms = frac_ms * 10;
+        frac_digits = frac_digits + 1;
+    }
+
+    return whole * 1000 + frac_ms;
+}
+
+/// Reads `"retry_after"` (seconds) from a Discord `429` JSON error body.
+pub proc parse_retry_after_from_json(body: str): u64 {
+    if body.len == 0 {
+        return 0;
+    }
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, body) catch {
+        return 0;
+    };
+    if !root.is_object() {
+        return 0;
+    }
+    let rf = root.get_f64("retry_after");
+    if rf.is_some() {
+        let v: f64 = rf.unwrap();
+        if v <= 0.0 {
+            return 0;
+        }
+        return @cast(u64, v * 1000.0 + 0.5);
+    }
+    let ri = root.get_i64("retry_after");
+    if ri.is_some() {
+        let v: i64 = ri.unwrap();
+        if v <= 0 {
+            return 0;
+        }
+        return @cast(u64, v) * 1000;
+    }
+    return 0;
+}
+
+proc parse_i64_or_default(text: str, def_val: i64): i64 {
+    if text.len == 0 {
+        return def_val;
+    }
+    return s.parse_i64(text) catch {
+        return def_val;
+    };
+}
+
+/// Extracts all rate-limit headers (and `429` JSON fallback) from `resp`.
+pub proc parse_rate_limit(resp: &HttpResponse): RateLimitInfo {
+    let bucket_s: str = resp.&.get_header("X-RateLimit-Bucket");
+    let limit_s: str = resp.&.get_header("X-RateLimit-Limit");
+    let rem_s: str = resp.&.get_header("X-RateLimit-Remaining");
+    let reset_after_s: str = resp.&.get_header("X-RateLimit-Reset-After");
+    let global_s: str = resp.&.get_header("X-RateLimit-Global");
+    let retry_after_s: str = resp.&.get_header("Retry-After");
+
+    mut has_hdrs: bool = false;
+    if bucket_s.len > 0 or limit_s.len > 0 or rem_s.len > 0 or reset_after_s.len > 0 {
+        has_hdrs = true;
+    }
+
+    let limit_val: i64 = parse_i64_or_default(limit_s, -1);
+    let rem_val: i64 = parse_i64_or_default(rem_s, -1);
+
+    let reset_ms: u64 = parse_seconds_to_ms(reset_after_s);
+    mut retry_ms: u64 = parse_seconds_to_ms(retry_after_s);
+    if retry_ms == 0 and resp.&.status == 429 {
+        retry_ms = parse_retry_after_from_json(resp.&.body.as_str());
+    }
+
+    let is_glob: bool = s.eq_ignore_ascii_case(global_s, "true");
+
+    return RateLimitInfo {
+        .bucket = String.from_str(bucket_s),
+        .limit = limit_val,
+        .remaining = rem_val,
+        .reset_after_ms = reset_ms,
+        .retry_after_ms = retry_ms,
+        .is_global = is_glob,
+        .has_headers = has_hdrs,
+    };
+}
+
+/// Returns how many milliseconds to sleep before retrying a `429` response (0 if not `429`).
+pub proc retry_delay_ms(status: u16, info: &RateLimitInfo): u64 {
+    if status != 429 {
+        return 0;
+    }
+    if info.&.retry_after_ms > 0 {
+        return info.&.retry_after_ms;
+    }
+    if info.&.reset_after_ms > 0 {
+        return info.&.reset_after_ms;
+    }
+    return 1000;
+}
+
+struct BucketEntry {
+    key: String;
+    remaining: i64;
+    reset_at_ms: u64;
+}
+
+/// Tracks global and per-route Discord rate-limit windows.
+pub struct RateLimiter {
+    entries: Vec(BucketEntry);
+    pub global_reset_at_ms: u64;
+}
+
+pub proc RateLimiter.init(): RateLimiter {
+    return RateLimiter {
+        .entries = Vec(BucketEntry).init(),
+        .global_reset_at_ms = 0,
+    };
+}
+
+pub proc (rl: &mut RateLimiter) deinit(): void {
+    mut i: usize = 0;
+    while i < rl.&.entries.len() {
+        let sl = rl.&.entries.as_mut_slice();
+        sl[i].key.deinit();
+        i = i + 1;
+    }
+    rl.&.entries.deinit();
+}
+
+proc find_bucket_idx(rl: &RateLimiter, route_key: str): isize {
+    mut i: usize = 0;
+    while i < rl.&.entries.len() {
+        if s.eq(rl.&.entries.at(i).key.as_str(), route_key) {
+            return @cast(isize, i);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Returns the number of milliseconds to wait before sending a request on `route_key`.
+pub proc (rl: &RateLimiter) wait_ms_for(route_key: str, now_ms: u64): u64 {
+    mut wait: u64 = 0;
+    if rl.&.global_reset_at_ms > now_ms {
+        wait = rl.&.global_reset_at_ms - now_ms;
+    }
+    let idx: isize = find_bucket_idx(rl, route_key);
+    if idx >= 0 {
+        let entry: BucketEntry = rl.&.entries.at(@cast(usize, idx));
+        if entry.remaining == 0 and entry.reset_at_ms > now_ms {
+            let route_wait: u64 = entry.reset_at_ms - now_ms;
+            if route_wait > wait {
+                wait = route_wait;
+            }
+        }
+    }
+    return wait;
+}
+
+/// Records rate-limit state from a completed Discord response at `now_ms`.
+pub proc (rl: &mut RateLimiter) record(route_key: str, info: &RateLimitInfo, status: u16, now_ms: u64): void {
+    if status == 429 and info.&.is_global {
+        let delay: u64 = retry_delay_ms(status, info);
+        let until: u64 = now_ms + delay;
+        if until > rl.&.global_reset_at_ms {
+            rl.&.global_reset_at_ms = until;
+        }
+    }
+
+    if !info.&.has_headers and status != 429 {
+        return;
+    }
+
+    mut reset_ms: u64 = info.&.reset_after_ms;
+    if status == 429 {
+        let d: u64 = retry_delay_ms(status, info);
+        if d > reset_ms {
+            reset_ms = d;
+        }
+    }
+    let reset_at: u64 = now_ms + reset_ms;
+    mut rem: i64 = info.&.remaining;
+    if status == 429 {
+        rem = 0;
+    }
+
+    let idx: isize = find_bucket_idx(rl, route_key);
+    if idx >= 0 {
+        let sl = rl.&.entries.as_mut_slice();
+        sl[@cast(usize, idx)].remaining = rem;
+        sl[@cast(usize, idx)].reset_at_ms = reset_at;
+    } else {
+        rl.&.entries.push(BucketEntry {
+            .key = String.from_str(route_key),
+            .remaining = rem,
+            .reset_at_ms = reset_at,
+        });
+    }
+}

@@ -1,0 +1,81 @@
+//! Phase 4 built-in `#test` suite for tinocord v0.1.0 (Rate-limit bucket handler).
+
+import std.string as s;
+import ..src.rest as rest;
+import ..src.rest : HttpResponse;
+import ..src.ratelimit as rl_mod;
+import ..src.ratelimit : RateLimitInfo, RateLimiter;
+
+#test "phase4: parse decimal seconds to ms"
+proc test_parse_seconds_to_ms(): void {
+    @assert(rl_mod.parse_seconds_to_ms("2") == 2000);
+    @assert(rl_mod.parse_seconds_to_ms("1.5") == 1500);
+    @assert(rl_mod.parse_seconds_to_ms("0.250") == 250);
+    @assert(rl_mod.parse_seconds_to_ms("0.001") == 1);
+    @assert(rl_mod.parse_seconds_to_ms("0.0015") == 2);
+    @assert(rl_mod.parse_seconds_to_ms("") == 0);
+}
+
+#test "phase4: parse X-RateLimit headers from response"
+proc test_parse_headers(): void {
+    let raw: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: abc123\r\nX-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 1.25\r\n\r\n{}";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+
+    mut info: RateLimitInfo = rl_mod.parse_rate_limit(&resp);
+    defer info.deinit();
+
+    @assert(info.has_headers);
+    @assert(s.eq(info.bucket.as_str(), "abc123"));
+    @assert(info.limit == 5);
+    @assert(info.remaining == 0);
+    @assert(info.reset_after_ms == 1250);
+    @assert(!info.is_global);
+}
+
+#test "phase4: parse 429 JSON retry_after fallback"
+proc test_parse_429_json(): void {
+    let raw: str = "HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Global: true\r\n\r\n{\"retry_after\":1.5,\"global\":true}";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+
+    mut info: RateLimitInfo = rl_mod.parse_rate_limit(&resp);
+    defer info.deinit();
+
+    @assert(info.is_global);
+    @assert(info.retry_after_ms == 1500);
+    @assert(rl_mod.retry_delay_ms(resp.status, &info) == 1500);
+}
+
+#test "phase4: per-route bucket wait tracking"
+proc test_bucket_wait(): void {
+    mut limiter: RateLimiter = RateLimiter.init();
+    defer limiter.deinit();
+
+    let raw: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: msg\r\nX-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 2.0\r\n\r\n{}";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+    mut info: RateLimitInfo = rl_mod.parse_rate_limit(&resp);
+    defer info.deinit();
+
+    limiter.record("POST /channels/1/messages", &info, 200, 10000);
+    @assert(limiter.wait_ms_for("POST /channels/1/messages", 10500) == 1500);
+    @assert(limiter.wait_ms_for("POST /channels/1/messages", 12500) == 0);
+    @assert(limiter.wait_ms_for("GET /users/@me", 10500) == 0);
+}
+
+#test "phase4: global 429 blocks all routes"
+proc test_global_429(): void {
+    mut limiter: RateLimiter = RateLimiter.init();
+    defer limiter.deinit();
+
+    let raw: str = "HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Global: true\r\nRetry-After: 1.0\r\n\r\n{}";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+    mut info: RateLimitInfo = rl_mod.parse_rate_limit(&resp);
+    defer info.deinit();
+
+    limiter.record("POST /channels/1/messages", &info, 429, 5000);
+    @assert(limiter.wait_ms_for("GET /users/@me", 5200) == 800);
+    @assert(limiter.wait_ms_for("GET /users/@me", 6100) == 0);
+}
