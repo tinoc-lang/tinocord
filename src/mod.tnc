@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 6: Core + TLS + REST + Rate-limits + Endpoints + WebSocket).
+//! Version: 0.1.0 (Phase 7: Core + TLS + REST + Rate-limits + Endpoints + WS + Gateway Proto).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -10,3 +10,4 @@ pub import .rest : HttpResponse, RestClient, find_header, build_request, parse_s
 pub import .ratelimit : RateLimitInfo, RateLimiter, parse_seconds_to_ms, parse_retry_after_from_json, parse_rate_limit, retry_delay_ms;
 pub import .endpoints : BotUser, GatewayBotInfo, SentMessage, path_me, path_gateway_bot, path_channel_messages, path_channel_message, path_add_reaction, build_message_body, parse_bot_user, parse_gateway_bot, parse_sent_message, get_current_user, get_gateway_bot, send_message, edit_message, delete_message, add_reaction;
 pub import .ws : WS_MAGIC, OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, WsFrame, WsClient, compute_accept_key, generate_sec_key, build_upgrade_request, verify_handshake_response, encode_client_frame, decode_frame_from_bytes;
+pub import .gateway_proto : GW_DISPATCH, GW_HEARTBEAT, GW_IDENTIFY, GW_PRESENCE_UPDATE, GW_VOICE_STATE_UPDATE, GW_RESUME, GW_RECONNECT, GW_REQUEST_GUILD_MEMBERS, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK, GatewayPacket, build_heartbeat, build_identify, build_resume, parse_packet;

@@ -1,0 +1,149 @@
+//! Discord Gateway v10 opcodes, packet parser, and outbound builders (`tinocord.gateway_proto`).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .intents : Intents;
+
+// Discord Gateway v10 Opcodes
+pub const GW_DISPATCH: i64 = 0;
+pub const GW_HEARTBEAT: i64 = 1;
+pub const GW_IDENTIFY: i64 = 2;
+pub const GW_PRESENCE_UPDATE: i64 = 3;
+pub const GW_VOICE_STATE_UPDATE: i64 = 4;
+pub const GW_RESUME: i64 = 6;
+pub const GW_RECONNECT: i64 = 7;
+pub const GW_REQUEST_GUILD_MEMBERS: i64 = 8;
+pub const GW_INVALID_SESSION: i64 = 9;
+pub const GW_HELLO: i64 = 10;
+pub const GW_HEARTBEAT_ACK: i64 = 11;
+
+/// Parsed top-level Discord Gateway envelope `{ op, s, t, d }`.
+pub struct GatewayPacket {
+    pub op: i64;
+    pub seq: i64; // -1 when null/absent
+    pub event_name: String;
+    pub heartbeat_interval_ms: u64;
+    pub can_resume: bool;
+    pub raw_json: String;
+}
+
+pub proc (p: &mut GatewayPacket) deinit(): void {
+    p.&.event_name.deinit();
+    p.&.raw_json.deinit();
+}
+
+/// Builds a Heartbeat payload (`op 1`). Pass `seq < 0` for the first heartbeat (`"d":null`).
+pub proc build_heartbeat(seq: i64): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_HEARTBEAT);
+    if seq < 0 {
+        w.field_null("d");
+    } else {
+        w.field_i64("d", seq);
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds an Identify payload (`op 2`) to start a new Gateway session.
+pub proc build_identify(token: str, intents: Intents): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_IDENTIFY);
+    w.key("d");
+    w.begin_object();
+    w.field_str("token", token);
+    w.field_u64("intents", intents.bits);
+    w.key("properties");
+    w.begin_object();
+    w.field_str("os", "linux");
+    w.field_str("browser", "tinocord");
+    w.field_str("device", "tinocord");
+    w.end_object();
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a Resume payload (`op 6`) to replay missed events after a reconnect.
+pub proc build_resume(token: str, session_id: str, seq: i64): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_RESUME);
+    w.key("d");
+    w.begin_object();
+    w.field_str("token", token);
+    w.field_str("session_id", session_id);
+    w.field_i64("seq", seq);
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Parses a raw Gateway JSON frame into `GatewayPacket`.
+pub proc parse_packet(raw_json: str): DiscordErr!GatewayPacket {
+    if raw_json.len == 0 {
+        return DiscordErr.JsonError;
+    }
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, raw_json) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    let op_opt = root.get_i64("op");
+    if op_opt.is_none() {
+        return DiscordErr.JsonError;
+    }
+    let op: i64 = op_opt.unwrap();
+
+    mut seq: i64 = -1;
+    let s_opt = root.get_i64("s");
+    if s_opt.is_some() {
+        seq = s_opt.unwrap();
+    }
+
+    mut ev_name: String = String.init();
+    let t_opt = root.get_str("t");
+    if t_opt.is_some() {
+        ev_name.push_str(t_opt.unwrap());
+    }
+
+    mut hb_ms: u64 = 0;
+    mut can_resume: bool = false;
+    let d_opt = root.get("d");
+    if d_opt.is_some() {
+        let d: jv.JsonValue = d_opt.unwrap();
+        if op == GW_HELLO and d.is_object() {
+            let hb_opt = d.get_i64("heartbeat_interval");
+            if hb_opt.is_some() and hb_opt.unwrap() > 0 {
+                hb_ms = @cast(u64, hb_opt.unwrap());
+            }
+        } else if op == GW_INVALID_SESSION and d.is_bool() {
+            let b_opt = d.as_bool();
+            if b_opt.is_some() {
+                can_resume = b_opt.unwrap();
+            }
+        }
+    }
+
+    return GatewayPacket {
+        .op = op,
+        .seq = seq,
+        .event_name = ev_name,
+        .heartbeat_interval_ms = hb_ms,
+        .can_resume = can_resume,
+        .raw_json = String.from_str(raw_json),
+    };
+}

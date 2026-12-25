@@ -1,0 +1,76 @@
+//! Phase 7 built-in `#test` suite for tinocord v0.1.0 (Gateway payloads & opcodes).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.intents : Intents;
+import ..src.gateway_proto as gw;
+import ..src.gateway_proto : GatewayPacket;
+
+#test "phase7: build heartbeat null and seq payloads"
+proc test_heartbeat_builder(): void {
+    mut hb0: String = gw.build_heartbeat(-1);
+    defer hb0.deinit();
+    @assert(s.contains(hb0.as_str(), "\"op\":1"));
+    @assert(s.contains(hb0.as_str(), "\"d\":null"));
+
+    mut hb42: String = gw.build_heartbeat(42);
+    defer hb42.deinit();
+    @assert(s.contains(hb42.as_str(), "\"op\":1"));
+    @assert(s.contains(hb42.as_str(), "\"d\":42"));
+}
+
+#test "phase7: build identify and resume payloads"
+proc test_identify_and_resume(): void {
+    mut id: String = gw.build_identify("fake.tok.123", Intents.all_message_bot());
+    defer id.deinit();
+    @assert(s.contains(id.as_str(), "\"op\":2"));
+    @assert(s.contains(id.as_str(), "\"token\":\"fake.tok.123\""));
+    @assert(s.contains(id.as_str(), "\"browser\":\"tinocord\""));
+
+    mut res: String = gw.build_resume("fake.tok.123", "sess-abc", 19);
+    defer res.deinit();
+    @assert(s.contains(res.as_str(), "\"op\":6"));
+    @assert(s.contains(res.as_str(), "\"session_id\":\"sess-abc\""));
+    @assert(s.contains(res.as_str(), "\"seq\":19"));
+}
+
+#test "phase7: parse Hello (op 10) heartbeat_interval"
+proc test_parse_hello(): void {
+    let raw: str = "{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":41250}}";
+    mut p: GatewayPacket = gw.parse_packet(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer p.deinit();
+    @assert(p.op == gw.GW_HELLO);
+    @assert(p.seq == -1);
+    @assert(p.heartbeat_interval_ms == 41250);
+}
+
+#test "phase7: parse Dispatch (op 0), Reconnect (op 7), Invalid Session (op 9)"
+proc test_parse_dispatch_and_control(): void {
+    let raw_d: str = "{\"op\":0,\"s\":7,\"t\":\"MESSAGE_CREATE\",\"d\":{\"content\":\"!ping\"}}";
+    mut pd: GatewayPacket = gw.parse_packet(raw_d) catch {
+        @assert(false);
+        return;
+    };
+    defer pd.deinit();
+    @assert(pd.op == gw.GW_DISPATCH);
+    @assert(pd.seq == 7);
+    @assert(s.eq(pd.event_name.as_str(), "MESSAGE_CREATE"));
+
+    mut pr: GatewayPacket = gw.parse_packet("{\"op\":7,\"d\":null}") catch {
+        @assert(false);
+        return;
+    };
+    defer pr.deinit();
+    @assert(pr.op == gw.GW_RECONNECT);
+
+    mut pi: GatewayPacket = gw.parse_packet("{\"op\":9,\"d\":true}") catch {
+        @assert(false);
+        return;
+    };
+    defer pi.deinit();
+    @assert(pi.op == gw.GW_INVALID_SESSION);
+    @assert(pi.can_resume);
+}

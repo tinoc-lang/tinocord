@@ -2,7 +2,7 @@
 
 Discord API v10 and Bot library for [Tinoc](https://github.com/tinoc-lang).
 
-Status: **v0.1.0 — Phase 6 of 15 complete.**
+Status: **v0.1.0 — Phase 7 of 15 complete.**
 
 ## Requirements
 
@@ -32,7 +32,7 @@ tinoc run examples/rest_smoke_test.tnc
 - [x] **Phase 4:** Rate-limit bucket handler (`X-RateLimit-*` & `429 retry_after`)
 - [x] **Phase 5:** Core REST endpoints (`@me`, `/gateway/bot`, send/edit/delete message, reactions) + live smoke test ✅
 - [x] **Phase 6:** RFC 6455 WebSocket client (`sha1` + `base64` over TLS)
-- [ ] **Phase 7:** Gateway payloads & opcodes (`Hello`, `Identify`, `Heartbeat`, `Dispatch`, `Reconnect`)
+- [x] **Phase 7:** Gateway payloads & opcodes (`Hello`, `Identify`, `Heartbeat`, `Dispatch`, `Reconnect`, `Resume`)
 - [ ] **Phase 8:** Heartbeat loop, sequence tracking & session resume
 - [ ] **Phase 9:** Typed event parser (`READY`, `MESSAGE_*`, `REACTION_*`, `GUILD_CREATE`)
 - [ ] **Phase 10:** High-level Bot client + live `examples/ping_bot.tnc` — *first live auto-replying bot!*
