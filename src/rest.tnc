@@ -1,0 +1,271 @@
+//! HTTPS REST client for Discord API v10 (`tinocord.rest`).
+
+import std.collections.string : String;
+import std.string as s;
+import .error : DiscordErr;
+import .config : DiscordConfig, API_BASE_PATH, build_auth_header;
+import .tls : TlsStream;
+
+/// Parsed HTTP/1.1 response from Discord's REST API.
+pub struct HttpResponse {
+    pub status: u16;
+    pub raw_headers: String;
+    pub body: String;
+}
+
+pub proc (r: HttpResponse) is_ok(): bool {
+    return r.status >= 200 and r.status < 300;
+}
+
+pub proc (r: &mut HttpResponse) deinit(): void {
+    r.&.raw_headers.deinit();
+    r.&.body.deinit();
+}
+
+/// Finds a response header value using case-insensitive ASCII matching.
+pub proc find_header(headers: str, name: str): str {
+    mut it = s.lines(headers);
+    mut first: bool = true;
+    while true {
+        let line_opt = it.next();
+        if line_opt.is_none() {
+            return "";
+        }
+        let raw_line: str = line_opt.unwrap();
+        if first {
+            first = false;
+        } else {
+            let line: str = s.trim(raw_line);
+            let colon_opt = s.index_of_byte(line, 58); // ':'
+            if colon_opt.is_some() {
+                let idx: usize = colon_opt.unwrap();
+                let h_name: str = s.trim(line[0..idx]);
+                if s.eq_ignore_ascii_case(h_name, name) {
+                    return s.trim(line[idx + 1..line.len]);
+                }
+            }
+        }
+    }
+    return "";
+}
+
+pub proc (r: &HttpResponse) get_header(name: str): str {
+    return find_header(r.&.raw_headers.as_str(), name);
+}
+
+/// Builds a raw HTTP/1.1 request for `discord.com/api/v10<path>`.
+pub proc build_request(cfg: DiscordConfig, method: str, path: str, json_body: str): String {
+    mut req: String = String.init();
+    req.push_str(method);
+    req.push_byte(32); // ' '
+    if !s.starts_with(path, "/api/") {
+        req.push_str(API_BASE_PATH);
+    }
+    if path.len == 0 or path[0] != 47 { // '/'
+        req.push_byte(47);
+    }
+    req.push_str(path);
+    req.push_str(" HTTP/1.1\r\nHost: ");
+    req.push_str(cfg.api_host);
+    req.push_str("\r\nAuthorization: ");
+    mut auth: String = build_auth_header(cfg.token);
+    defer auth.deinit();
+    req.push_str(auth.as_str());
+    req.push_str("\r\nUser-Agent: ");
+    req.push_str(cfg.user_agent);
+    req.push_str("\r\nAccept: application/json\r\n");
+
+    if json_body.len > 0 {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ");
+        req.push_u64(@cast(u64, json_body.len));
+        req.push_str("\r\n");
+    } else if s.eq(method, "POST") or s.eq(method, "PUT") or s.eq(method, "PATCH") {
+        req.push_str("Content-Length: 0\r\n");
+    }
+
+    req.push_str("Connection: close\r\n\r\n");
+    if json_body.len > 0 {
+        req.push_str(json_body);
+    }
+    return req;
+}
+
+/// Parses the 3-digit HTTP status code from the response status line.
+pub proc parse_status_code(headers: str): u16 {
+    let sp1 = s.index_of_byte(headers, 32); // ' '
+    if sp1.is_none() {
+        return 0;
+    }
+    let after: str = headers[sp1.unwrap() + 1..headers.len];
+    mut code: u16 = 0;
+    mut i: usize = 0;
+    while i < 3 and i < after.len {
+        let ch: u8 = after[i];
+        if ch < 48 or ch > 57 {
+            return 0;
+        }
+        code = code * 10 + @cast(u16, ch - 48);
+        i = i + 1;
+    }
+    if i != 3 {
+        return 0;
+    }
+    return code;
+}
+
+proc hex_val(ch: u8): i32 {
+    if ch >= 48 and ch <= 57 {
+        return @cast(i32, ch - 48);
+    }
+    if ch >= 65 and ch <= 70 {
+        return @cast(i32, ch - 65 + 10);
+    }
+    if ch >= 97 and ch <= 102 {
+        return @cast(i32, ch - 97 + 10);
+    }
+    return -1;
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body.
+pub proc decode_chunked(body: str): String {
+    mut out: String = String.init();
+    mut pos: usize = 0;
+
+    while pos < body.len {
+        let crlf_opt = s.index_of(body[pos..body.len], "\r\n");
+        if crlf_opt.is_none() {
+            break;
+        }
+        let line_len: usize = crlf_opt.unwrap();
+        let size_line: str = body[pos..pos + line_len];
+        pos = pos + line_len + 2;
+
+        // Parse chunk size in hex (stop at ';' extension if present)
+        mut size: usize = 0;
+        mut i: usize = 0;
+        mut valid: bool = false;
+        while i < size_line.len {
+            let ch: u8 = size_line[i];
+            if ch == 59 { // ';'
+                break;
+            }
+            let d: i32 = hex_val(ch);
+            if d < 0 {
+                break;
+            }
+            size = size * 16 + @cast(usize, d);
+            valid = true;
+            i = i + 1;
+        }
+        if !valid or size == 0 {
+            break;
+        }
+        if pos + size > body.len {
+            out.push_str(body[pos..body.len]);
+            break;
+        }
+        out.push_str(body[pos..pos + size]);
+        pos = pos + size;
+        if pos + 2 <= body.len and body[pos] == 13 and body[pos + 1] == 10 {
+            pos = pos + 2;
+        }
+    }
+    return out;
+}
+
+/// Parses a complete raw HTTP/1.1 response string into `HttpResponse`.
+pub proc parse_response(raw: str): HttpResponse {
+    let sep_opt = s.index_of(raw, "\r\n\r\n");
+    if sep_opt.is_none() {
+        return HttpResponse {
+            .status = 0,
+            .raw_headers = String.from_str(raw),
+            .body = String.init(),
+        };
+    }
+    let sep_pos: usize = sep_opt.unwrap();
+    let hdrs: str = raw[0..sep_pos];
+    let raw_body: str = raw[sep_pos + 4..raw.len];
+    let status: u16 = parse_status_code(hdrs);
+
+    let te: str = find_header(hdrs, "Transfer-Encoding");
+    mut body: String = String.init();
+    if s.contains(te, "chunked") or s.contains(te, "Chunked") {
+        body.deinit();
+        body = decode_chunked(raw_body);
+    } else {
+        body.push_str(raw_body);
+    }
+
+    return HttpResponse {
+        .status = status,
+        .raw_headers = String.from_str(hdrs),
+        .body = body,
+    };
+}
+
+/// Discord REST API v10 client using OpenSSL TLS.
+pub struct RestClient {
+    pub cfg: DiscordConfig;
+}
+
+pub proc RestClient.new(cfg: DiscordConfig): RestClient {
+    return RestClient { .cfg = cfg };
+}
+
+/// Sends an HTTPS request to Discord API v10 and returns the parsed response.
+pub proc (c: RestClient) request(method: str, path: str, json_body: str): DiscordErr!HttpResponse {
+    try c.cfg.validate();
+
+    mut tls: TlsStream = try TlsStream.connect(c.cfg.api_host, c.cfg.api_port);
+    defer tls.close();
+    tls.set_read_timeout_ms(10000);
+
+    mut req: String = build_request(c.cfg, method, path, json_body);
+    defer req.deinit();
+    try tls.write_str(req.as_str());
+
+    mut raw: String = String.init();
+    defer raw.deinit();
+    mut chunk: [4096]u8 = [0; 4096];
+    let max_bytes: usize = 4194304; // 4 MiB safety cap
+
+    while raw.len() < max_bytes {
+        let n: usize = tls.read(chunk[0..4096]) catch {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        mut i: usize = 0;
+        while i < n {
+            raw.push_byte(chunk[i]);
+            i = i + 1;
+        }
+    }
+
+    if raw.len() == 0 {
+        return DiscordErr.HttpError;
+    }
+    return parse_response(raw.as_str());
+}
+
+pub proc (c: RestClient) get(path: str): DiscordErr!HttpResponse {
+    return c.request("GET", path, "");
+}
+
+pub proc (c: RestClient) post(path: str, json_body: str): DiscordErr!HttpResponse {
+    return c.request("POST", path, json_body);
+}
+
+pub proc (c: RestClient) patch(path: str, json_body: str): DiscordErr!HttpResponse {
+    return c.request("PATCH", path, json_body);
+}
+
+pub proc (c: RestClient) put(path: str, json_body: str): DiscordErr!HttpResponse {
+    return c.request("PUT", path, json_body);
+}
+
+pub proc (c: RestClient) delete(path: str): DiscordErr!HttpResponse {
+    return c.request("DELETE", path, "");
+}

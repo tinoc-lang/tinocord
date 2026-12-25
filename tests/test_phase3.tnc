@@ -1,0 +1,72 @@
+//! Phase 3 built-in `#test` suite for tinocord v0.1.0 (HTTPS REST client).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.config : DiscordConfig;
+import ..src.intents : Intents;
+import ..src.rest as rest;
+import ..src.rest : HttpResponse;
+
+#test "phase3: build GET request with auth and user-agent"
+proc test_build_get(): void {
+    let fake_tok: str = "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.GaBcDe.1234567890abcdefghij";
+    let cfg: DiscordConfig = DiscordConfig.new(fake_tok, Intents.default_non_privileged());
+    mut req: String = rest.build_request(cfg, "GET", "/users/@me", "");
+    defer req.deinit();
+
+    let rs: str = req.as_str();
+    @assert(s.starts_with(rs, "GET /api/v10/users/@me HTTP/1.1\r\n"));
+    @assert(s.contains(rs, "Host: discord.com\r\n"));
+    @assert(s.contains(rs, "Authorization: Bot "));
+    @assert(s.contains(rs, "User-Agent: DiscordBot"));
+    @assert(s.contains(rs, "Connection: close\r\n\r\n"));
+}
+
+#test "phase3: build POST request with JSON body"
+proc test_build_post(): void {
+    let fake_tok: str = "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.GaBcDe.1234567890abcdefghij";
+    let cfg: DiscordConfig = DiscordConfig.new(fake_tok, Intents.default_non_privileged());
+    let body: str = "{\"content\":\"hello\"}";
+    mut req: String = rest.build_request(cfg, "POST", "/channels/123/messages", body);
+    defer req.deinit();
+
+    let rs: str = req.as_str();
+    @assert(s.starts_with(rs, "POST /api/v10/channels/123/messages HTTP/1.1\r\n"));
+    @assert(s.contains(rs, "Content-Type: application/json\r\n"));
+    @assert(s.contains(rs, "Content-Length: 19\r\n"));
+    @assert(s.ends_with(rs, "\r\n\r\n{\"content\":\"hello\"}"));
+}
+
+#test "phase3: parse normal HTTP response and headers"
+proc test_parse_response(): void {
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-RateLimit-Remaining: 4\r\n\r\n{\"id\":\"123\"}";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+
+    @assert(resp.status == 200);
+    @assert(resp.is_ok());
+    @assert(s.eq(resp.get_header("content-type"), "application/json"));
+    @assert(s.eq(resp.get_header("x-ratelimit-remaining"), "4"));
+    @assert(s.eq(resp.body.as_str(), "{\"id\":\"123\"}"));
+}
+
+#test "phase3: decode chunked transfer-encoding response"
+proc test_parse_chunked(): void {
+    let raw: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\": \r\n5\r\ntrue}\r\n0\r\n\r\n";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+
+    @assert(resp.status == 200);
+    @assert(s.eq(resp.body.as_str(), "{\"ok\": true}"));
+}
+
+#test "phase3: parse error status code"
+proc test_parse_429(): void {
+    let raw: str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1.5\r\n\r\n{\"retry_after\":1.5}";
+    mut resp: HttpResponse = rest.parse_response(raw);
+    defer resp.deinit();
+
+    @assert(resp.status == 429);
+    @assert(!resp.is_ok());
+    @assert(s.eq(resp.get_header("Retry-After"), "1.5"));
+}
