@@ -1,0 +1,4 @@
+# Copy this file to token.txt and fill in your values.
+# token.txt is in .gitignore so git will never commit it.
+DISCORD_TOKEN=your_bot_token_here
+DISCORD_CHANNEL_ID=your_test_channel_id_here

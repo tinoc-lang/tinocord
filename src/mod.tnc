@@ -1,11 +1,12 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 5: Core types + TLS + REST + Rate-limits + Core Endpoints).
+//! Version: 0.1.0 (Phase 6: Core + TLS + REST + Rate-limits + Endpoints + WebSocket).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
 pub import .intents : Intents;
-pub import .config : DiscordConfig, VERSION, API_VERSION, API_HOST, API_BASE_PATH, GATEWAY_HOST, USER_AGENT, validate_token, build_auth_header;
+pub import .config : DiscordConfig, VERSION, API_VERSION, API_HOST, API_BASE_PATH, GATEWAY_HOST, GATEWAY_QUERY, USER_AGENT, validate_token, build_auth_header;
 pub import .tls : TlsStream, openssl_self_test;
 pub import .rest : HttpResponse, RestClient, find_header, build_request, parse_status_code, decode_chunked, parse_response;
 pub import .ratelimit : RateLimitInfo, RateLimiter, parse_seconds_to_ms, parse_retry_after_from_json, parse_rate_limit, retry_delay_ms;
 pub import .endpoints : BotUser, GatewayBotInfo, SentMessage, path_me, path_gateway_bot, path_channel_messages, path_channel_message, path_add_reaction, build_message_body, parse_bot_user, parse_gateway_bot, parse_sent_message, get_current_user, get_gateway_bot, send_message, edit_message, delete_message, add_reaction;
+pub import .ws : WS_MAGIC, OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, WsFrame, WsClient, compute_accept_key, generate_sec_key, build_upgrade_request, verify_handshake_response, encode_client_frame, decode_frame_from_bytes;

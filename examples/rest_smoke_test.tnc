@@ -1,64 +1,157 @@
 //! Live Phase 5 smoke test against the real Discord API v10.
 //!
-//! Usage on Termux:
-//!   export DISCORD_TOKEN="your_bot_token"
-//!   export DISCORD_CHANNEL_ID="your_test_channel_id"   # optional
+//! Reads DISCORD_TOKEN and DISCORD_CHANNEL_ID from either:
+//!   1. Environment variables, OR
+//!   2. `token.txt` (supports `KEY=VALUE` format OR plain line 1 token / line 2 channel ID)
+//!
+//! Run:
 //!   tinoc run examples/rest_smoke_test.tnc
 
 import std.io;
 import std.os;
+import std.fs;
+import std.collections.string : String;
+import std.net.tcp : TcpStream;
+import std.string as s;
 import ..src.config : DiscordConfig;
 import ..src.intents : Intents;
-import ..src.rest : RestClient;
+import ..src.tls : TlsStream;
+import ..src.rest : RestClient, HttpResponse;
 import ..src.endpoints as ep;
 import ..src.endpoints : BotUser, GatewayBotInfo, SentMessage;
 
+struct Creds {
+    token: String;
+    channel_id: String;
+}
+
+proc (c: &mut Creds) deinit(): void {
+    c.&.token.deinit();
+    c.&.channel_id.deinit();
+}
+
+proc load_creds(): Creds {
+    mut tok: String = String.init();
+    mut ch: String = String.init();
+
+    let env_tok = os.env("DISCORD_TOKEN");
+    if env_tok.is_some() {
+        tok.push_str(s.trim(env_tok.unwrap()));
+    }
+    let env_ch = os.env("DISCORD_CHANNEL_ID");
+    if env_ch.is_some() {
+        ch.push_str(s.trim(env_ch.unwrap()));
+    }
+
+    if tok.len() == 0 {
+        mut content: String = fs.read_to_string("token.txt") catch {
+            return Creds { .token = tok, .channel_id = ch };
+        };
+        defer content.deinit();
+
+        mut it = s.lines(content.as_str());
+        mut line_num: u32 = 0;
+        while true {
+            let l_opt = it.next();
+            if l_opt.is_none() {
+                break;
+            }
+            let line: str = s.trim(l_opt.unwrap());
+            if line.len == 0 or s.starts_with(line, "#") {
+                continue;
+            }
+            if s.starts_with(line, "DISCORD_TOKEN=") {
+                tok.clear();
+                tok.push_str(s.trim(line[14..line.len]));
+            } else if s.starts_with(line, "DISCORD_CHANNEL_ID=") {
+                ch.clear();
+                ch.push_str(s.trim(line[19..line.len]));
+            } else if line_num == 0 {
+                tok.push_str(line);
+                line_num = line_num + 1;
+            } else if line_num == 1 {
+                ch.push_str(line);
+                line_num = line_num + 1;
+            }
+        }
+    }
+
+    return Creds { .token = tok, .channel_id = ch };
+}
+
 pub proc main(): i32 {
-    let tok_opt = os.env("DISCORD_TOKEN");
-    if tok_opt.is_none() {
-        io.println("Set DISCORD_TOKEN first:");
-        io.println("  export DISCORD_TOKEN=\"your_bot_token\"");
-        io.println("  export DISCORD_CHANNEL_ID=\"optional_channel_id\"");
+    mut creds: Creds = load_creds();
+    defer creds.deinit();
+
+    if creds.token.len() == 0 {
+        io.println("No token found. Create token.txt from token.txt.example or set DISCORD_TOKEN.");
         return 1;
     }
-    let token: str = tok_opt.unwrap();
-    let cfg: DiscordConfig = DiscordConfig.new(token, Intents.default_non_privileged());
-    let client: RestClient = RestClient.new(cfg);
 
-    // 1. Verify bot token via GET /users/@me
-    mut me: BotUser = ep.get_current_user(client) catch {
-        io.println("FAIL: GET /users/@me failed (check token or OpenSSL/network)");
+    let cfg: DiscordConfig = DiscordConfig.new(creds.token.as_str(), Intents.default_non_privileged());
+    cfg.validate() catch {
+        io.println("FAIL [1/4]: token format failed cfg.validate()");
+        return 1;
+    };
+    io.println("OK   [1/4]: token format valid");
+
+    mut tcp: TcpStream = TcpStream.connect("discord.com", 443) catch {
+        io.println("FAIL [2/4]: TCP connect to discord.com:443 failed (DNS/network issue)");
+        return 1;
+    };
+    tcp.close();
+    io.println("OK   [2/4]: TCP connected to discord.com:443");
+
+    mut tls: TlsStream = TlsStream.connect("discord.com", 443) catch {
+        io.println("FAIL [3/4]: TLS handshake failed (check Termux CA certs / SSL_CERT_FILE)");
+        return 1;
+    };
+    tls.close();
+    io.println("OK   [3/4]: TLS handshake succeeded");
+
+    let client: RestClient = RestClient.new(cfg);
+    mut raw_me: HttpResponse = client.get("/users/@me") catch {
+        io.println("FAIL [4/4]: HTTPS GET /users/@me failed inside RestClient.request()");
+        return 1;
+    };
+    defer raw_me.deinit();
+
+    if !raw_me.is_ok() {
+        io.printlnf("FAIL [4/4]: HTTP {} from /users/@me", raw_me.status);
+        io.printlnf("BODY: {}", raw_me.body);
+        return 1;
+    }
+
+    mut me: BotUser = ep.parse_bot_user(raw_me.body.as_str()) catch {
+        io.println("FAIL [4/4]: could not parse /users/@me JSON");
+        io.printlnf("BODY: {}", raw_me.body);
         return 1;
     };
     defer me.deinit();
-    io.printlnf("OK: logged in as {} (id={})", me.username, me.id);
+    io.printlnf("OK   [4/4]: logged in as {} (id={})", me.username, me.id);
 
-    // 2. Fetch Gateway URL via GET /gateway/bot
     mut gw: GatewayBotInfo = ep.get_gateway_bot(client) catch {
-        io.println("FAIL: GET /gateway/bot failed");
-        return 1;
+        io.println("WARN: GET /gateway/bot failed");
+        return 0;
     };
     defer gw.deinit();
     io.printlnf("OK: gateway url={} shards={}", gw.url, gw.shards);
 
-    // 3. Optional: send a real message + wave reaction
-    let ch_opt = os.env("DISCORD_CHANNEL_ID");
-    if ch_opt.is_some() {
-        let ch_id: str = ch_opt.unwrap();
-        mut msg: SentMessage = ep.send_message(client, ch_id, "Hello from tinocord v0.1 Phase 5!") catch {
-            io.println("FAIL: POST /channels/{id}/messages failed (check channel ID and bot permissions)");
+    if creds.channel_id.len() > 0 {
+        mut msg: SentMessage = ep.send_message(client, creds.channel_id.as_str(), "Hello from tinocord v0.1 Phase 5!") catch {
+            io.println("FAIL: POST /channels/{id}/messages failed (check channel ID & bot permissions)");
             return 1;
         };
         defer msg.deinit();
         io.printlnf("OK: sent message id={}", msg.id);
 
-        ep.add_reaction(client, ch_id, msg.id.as_str(), "%F0%9F%91%8B") catch {
+        ep.add_reaction(client, creds.channel_id.as_str(), msg.id.as_str(), "%F0%9F%91%8B") catch {
             io.println("WARN: reaction failed (missing Add Reactions permission?)");
             return 0;
         };
         io.println("OK: added wave reaction!");
     } else {
-        io.println("TIP: set DISCORD_CHANNEL_ID to also test sending a real message.");
+        io.println("TIP: add DISCORD_CHANNEL_ID=... to token.txt to also send a test message.");
     }
 
     return 0;

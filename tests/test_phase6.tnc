@@ -1,0 +1,67 @@
+//! Phase 6 built-in `#test` suite for tinocord v0.1.0 (RFC 6455 WebSocket).
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ..src.ws as ws;
+import ..src.ws : WsFrame;
+
+#test "phase6: RFC 6455 Sec-WebSocket-Accept vector"
+proc test_accept_key(): void {
+    // Official RFC 6455 Section 1.3 test vector
+    let key: str = "dGhlIHNhbXBsZSBub25jZQ==";
+    mut acc: String = ws.compute_accept_key(key);
+    defer acc.deinit();
+    @assert(s.eq(acc.as_str(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+}
+
+#test "phase6: upgrade request builder and verifier"
+proc test_handshake(): void {
+    let key: str = "dGhlIHNhbXBsZSBub25jZQ==";
+    mut req: String = ws.build_upgrade_request("gateway.discord.gg", "/?v=10&encoding=json", key);
+    defer req.deinit();
+    @assert(s.starts_with(req.as_str(), "GET /?v=10&encoding=json HTTP/1.1\r\n"));
+    @assert(s.contains(req.as_str(), "Upgrade: websocket\r\n"));
+    @assert(s.contains(req.as_str(), "Sec-WebSocket-Version: 13\r\n"));
+
+    let ok_resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    @assert(ws.verify_handshake_response(ok_resp, key));
+
+    let bad_resp: str = "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: WRONG=\r\n\r\n";
+    @assert(!ws.verify_handshake_response(bad_resp, key));
+    let bad_status: str = "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    @assert(!ws.verify_handshake_response(bad_status, key));
+}
+
+#test "phase6: encode masked client frame and decode roundtrip"
+proc test_frame_roundtrip(): void {
+    let msg: str = "{\"op\":1,\"d\":null}";
+    let mask: [4]u8 = [0x37, 0xFA, 0x21, 0x3D];
+    mut encoded: Vec(u8) = ws.encode_client_frame(ws.OP_TEXT, msg.ptr[0..msg.len], mask);
+    defer encoded.deinit();
+
+    let sl = encoded.as_slice();
+    @assert(sl[0] == 0x81); // FIN + TEXT
+    @assert((sl[1] & 0x80) != 0); // MASK bit set
+
+    let decoded_opt = ws.decode_frame_from_bytes(sl);
+    @assert(decoded_opt.is_some());
+    mut f: WsFrame = decoded_opt.unwrap();
+    defer f.deinit();
+
+    @assert(f.fin);
+    @assert(f.opcode == ws.OP_TEXT);
+    @assert(s.eq(f.payload.as_str(), msg));
+}
+
+#test "phase6: decode unmasked server frame"
+proc test_decode_server_frame(): void {
+    mut raw: [7]u8 = [0x81, 0x05, 72, 101, 108, 108, 111]; // "Hello"
+    let opt = ws.decode_frame_from_bytes(raw[0..7]);
+    @assert(opt.is_some());
+    mut f: WsFrame = opt.unwrap();
+    defer f.deinit();
+    @assert(f.fin);
+    @assert(f.opcode == ws.OP_TEXT);
+    @assert(s.eq(f.payload.as_str(), "Hello"));
+}

@@ -5,6 +5,7 @@
 
 import std.mem : Arena, kb;
 import std.net.tcp : TcpStream;
+import std.os;
 import std.string as s;
 import .error : DiscordErr;
 
@@ -26,6 +27,8 @@ extern <openssl/ssl.h> {
     proc c_ssl_ctx_free(ctx: *mut void): void;
     #cname "SSL_CTX_set_default_verify_paths"
     proc c_ssl_ctx_set_default_verify_paths(ctx: *mut void): i32;
+    #cname "SSL_CTX_load_verify_locations"
+    proc c_ssl_ctx_load_verify_locations(ctx: *mut void, ca_file: *u8, ca_path: *u8): i32;
     #cname "SSL_CTX_set_verify"
     proc c_ssl_ctx_set_verify(ctx: *mut void, mode: i32, cb: *void): void;
     #cname "SSL_new"
@@ -58,6 +61,21 @@ pub struct TlsStream {
     open: bool;
 }
 
+proc load_ca_certs(ctx: *mut void): void {
+    let _ = c_ssl_ctx_set_default_verify_paths(ctx);
+    // Termux fallback if default OpenSSL paths are not populated
+    mut arena: Arena = Arena.create(kb(1));
+    defer arena.destroy();
+    let custom_opt = os.env("SSL_CERT_FILE");
+    if custom_opt.is_some() {
+        let p: [*]u8 = s.to_cstr(&mut arena, custom_opt.unwrap());
+        let _ = c_ssl_ctx_load_verify_locations(ctx, @cast(*u8, p), nullptr);
+    }
+    let termux_ca: str = "/data/data/com.termux/files/usr/etc/tls/cert.pem";
+    let tp: [*]u8 = s.to_cstr(&mut arena, termux_ca);
+    let _rc = c_ssl_ctx_load_verify_locations(ctx, @cast(*u8, tp), nullptr);
+}
+
 proc connect_internal(host: str, port: u16, verify_peer: bool): DiscordErr!TlsStream {
     if host.len == 0 or port == 0 {
         return DiscordErr.InvalidConfig;
@@ -80,7 +98,7 @@ proc connect_internal(host: str, port: u16, verify_peer: bool): DiscordErr!TlsSt
     }
 
     if verify_peer {
-        let _ = c_ssl_ctx_set_default_verify_paths(ctx);
+        load_ca_certs(ctx);
         c_ssl_ctx_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
     } else {
         c_ssl_ctx_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
@@ -240,7 +258,7 @@ pub proc openssl_self_test(): bool {
     if ctx == nullptr {
         return false;
     }
-    let _ = c_ssl_ctx_set_default_verify_paths(ctx);
+    load_ca_certs(ctx);
     c_ssl_ctx_free(ctx);
     return true;
 }
