@@ -1,0 +1,102 @@
+//! Phase 8 built-in `#test` suite for tinocord v0.1.0 (Gateway session & heartbeat).
+
+import std.string as s;
+import ..src.gateway_proto as gw;
+import ..src.gateway_proto : GatewayPacket;
+import ..src.gateway_session as gws;
+import ..src.gateway_session : GatewaySession, GatewayAction;
+
+#test "phase8: Hello triggers Identify first, then Resume after READY"
+proc test_hello_and_resume(): void {
+    mut sess: GatewaySession = GatewaySession.init();
+    defer sess.deinit();
+
+    mut hello: GatewayPacket = gw.parse_packet("{\"op\":10,\"d\":{\"heartbeat_interval\":40000}}") catch {
+        @assert(false);
+        return;
+    };
+    defer hello.deinit();
+
+    @assert(sess.handle_packet(&hello, 1000) == GatewayAction.SendIdentify);
+    @assert(sess.heartbeat_interval_ms == 40000);
+
+    mut ready: GatewayPacket = gw.parse_packet("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"abc123\",\"resume_gateway_url\":\"wss://us-east1.gateway.discord.gg\"}}") catch {
+        @assert(false);
+        return;
+    };
+    defer ready.deinit();
+
+    @assert(sess.handle_packet(&ready, 1100) == GatewayAction.None);
+    @assert(sess.ready);
+    @assert(sess.seq == 1);
+    @assert(s.eq(sess.session_id.as_str(), "abc123"));
+    @assert(sess.handle_packet(&hello, 2000) == GatewayAction.SendResume);
+}
+
+#test "phase8: heartbeat timer and zombie detection"
+proc test_heartbeat_and_zombie(): void {
+    mut sess: GatewaySession = GatewaySession.init();
+    defer sess.deinit();
+
+    mut hello: GatewayPacket = gw.parse_packet("{\"op\":10,\"d\":{\"heartbeat_interval\":10000}}") catch {
+        @assert(false);
+        return;
+    };
+    defer hello.deinit();
+    let _ = sess.handle_packet(&hello, 0);
+
+    @assert(!sess.should_heartbeat(5000));
+    @assert(sess.should_heartbeat(10000));
+
+    sess.mark_heartbeat_sent(10000);
+    @assert(sess.awaiting_ack);
+    @assert(!sess.is_zombie(15000));
+    @assert(sess.is_zombie(20000));
+
+    mut ack: GatewayPacket = gw.parse_packet("{\"op\":11}") catch {
+        @assert(false);
+        return;
+    };
+    defer ack.deinit();
+    let _a = sess.handle_packet(&ack, 12000);
+    @assert(!sess.awaiting_ack);
+    @assert(!sess.is_zombie(25000));
+}
+
+#test "phase8: Reconnect and Invalid Session handling"
+proc test_reconnect_and_invalid(): void {
+    mut sess: GatewaySession = GatewaySession.init();
+    defer sess.deinit();
+    sess.set_ready("sid-9", "wss://gateway.discord.gg");
+    sess.record_seq(5);
+
+    mut rec: GatewayPacket = gw.parse_packet("{\"op\":7,\"d\":null}") catch {
+        @assert(false);
+        return;
+    };
+    defer rec.deinit();
+    @assert(sess.handle_packet(&rec, 100) == GatewayAction.ReconnectResume);
+
+    mut inv_res: GatewayPacket = gw.parse_packet("{\"op\":9,\"d\":true}") catch {
+        @assert(false);
+        return;
+    };
+    defer inv_res.deinit();
+    @assert(sess.handle_packet(&inv_res, 200) == GatewayAction.ReconnectResume);
+
+    mut inv_fresh: GatewayPacket = gw.parse_packet("{\"op\":9,\"d\":false}") catch {
+        @assert(false);
+        return;
+    };
+    defer inv_fresh.deinit();
+    @assert(sess.handle_packet(&inv_fresh, 300) == GatewayAction.ReconnectFresh);
+    @assert(!sess.has_session());
+    @assert(sess.seq == -1);
+}
+
+#test "phase8: extract host from wss URL"
+proc test_extract_host(): void {
+    @assert(s.eq(gws.extract_host_from_wss("wss://gateway.discord.gg"), "gateway.discord.gg"));
+    @assert(s.eq(gws.extract_host_from_wss("wss://us-east1.gateway.discord.gg/?v=10"), "us-east1.gateway.discord.gg"));
+    @assert(s.eq(gws.extract_host_from_wss("wss://example.com:443/path"), "example.com"));
+}

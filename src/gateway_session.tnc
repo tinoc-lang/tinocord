@@ -1,0 +1,191 @@
+//! Discord Gateway v10 session state, heartbeat timer, and resume logic (`tinocord.gateway_session`).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.string as s;
+import .gateway_proto : GatewayPacket, GW_DISPATCH, GW_HEARTBEAT, GW_RECONNECT, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK;
+
+/// Action returned by the session state machine after processing a Gateway packet.
+pub enum GatewayAction {
+    None,
+    SendIdentify,
+    SendResume,
+    SendHeartbeat,
+    ReconnectResume,
+    ReconnectFresh,
+}
+
+/// Tracks sequence number, heartbeat timing, and session resume metadata.
+pub struct GatewaySession {
+    pub seq: i64;
+    pub heartbeat_interval_ms: u64;
+    pub last_heartbeat_sent_ms: u64;
+    pub awaiting_ack: bool;
+    pub session_id: String;
+    pub resume_gateway_url: String;
+    pub ready: bool;
+}
+
+pub proc GatewaySession.init(): GatewaySession {
+    return GatewaySession {
+        .seq = -1,
+        .heartbeat_interval_ms = 0,
+        .last_heartbeat_sent_ms = 0,
+        .awaiting_ack = false,
+        .session_id = String.init(),
+        .resume_gateway_url = String.init(),
+        .ready = false,
+    };
+}
+
+pub proc (gs: &mut GatewaySession) deinit(): void {
+    gs.&.session_id.deinit();
+    gs.&.resume_gateway_url.deinit();
+}
+
+pub proc (gs: &GatewaySession) has_session(): bool {
+    return gs.&.session_id.len() > 0 and gs.&.seq >= 0;
+}
+
+pub proc (gs: &mut GatewaySession) record_seq(new_seq: i64): void {
+    if new_seq >= 0 {
+        gs.&.seq = new_seq;
+    }
+}
+
+pub proc (gs: &mut GatewaySession) set_ready(session_id: str, resume_url: str): void {
+    gs.&.session_id.clear();
+    gs.&.session_id.push_str(session_id);
+    gs.&.resume_gateway_url.clear();
+    gs.&.resume_gateway_url.push_str(resume_url);
+    gs.&.ready = true;
+}
+
+pub proc (gs: &mut GatewaySession) clear_session(): void {
+    gs.&.session_id.clear();
+    gs.&.resume_gateway_url.clear();
+    gs.&.seq = -1;
+    gs.&.awaiting_ack = false;
+    gs.&.ready = false;
+}
+
+pub proc (gs: &mut GatewaySession) mark_heartbeat_sent(now_ms: u64): void {
+    gs.&.last_heartbeat_sent_ms = now_ms;
+    gs.&.awaiting_ack = true;
+}
+
+/// True when `heartbeat_interval_ms` has passed since the last heartbeat.
+pub proc (gs: &GatewaySession) should_heartbeat(now_ms: u64): bool {
+    if gs.&.heartbeat_interval_ms == 0 {
+        return false;
+    }
+    return now_ms >= gs.&.last_heartbeat_sent_ms + gs.&.heartbeat_interval_ms;
+}
+
+/// True if the previous heartbeat was never ACK'd and the next interval has elapsed.
+pub proc (gs: &GatewaySession) is_zombie(now_ms: u64): bool {
+    if !gs.&.awaiting_ack or gs.&.heartbeat_interval_ms == 0 {
+        return false;
+    }
+    return now_ms >= gs.&.last_heartbeat_sent_ms + gs.&.heartbeat_interval_ms;
+}
+
+/// Extracts hostname from a `wss://host...` URL (e.g. `"wss://gateway.discord.gg/"` -> `"gateway.discord.gg"`).
+pub proc extract_host_from_wss(url: str): str {
+    mut rest: str = url;
+    if s.starts_with(rest, "wss://") {
+        rest = rest[6..rest.len];
+    } else if s.starts_with(rest, "ws://") {
+        rest = rest[5..rest.len];
+    }
+    let slash_opt = s.index_of_byte(rest, 47); // '/'
+    if slash_opt.is_some() {
+        rest = rest[0..slash_opt.unwrap()];
+    }
+    let q_opt = s.index_of_byte(rest, 63); // '?'
+    if q_opt.is_some() {
+        rest = rest[0..q_opt.unwrap()];
+    }
+    let colon_opt = s.index_of_byte(rest, 58); // ':'
+    if colon_opt.is_some() {
+        rest = rest[0..colon_opt.unwrap()];
+    }
+    return rest;
+}
+
+/// Parses `d.session_id` and `d.resume_gateway_url` from a `READY` dispatch JSON payload.
+pub proc apply_ready_dispatch(gs: &mut GatewaySession, raw_json: str): bool {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, raw_json) catch {
+        return false;
+    };
+    let d_opt = root.get("d");
+    if d_opt.is_none() {
+        return false;
+    }
+    let d: jv.JsonValue = d_opt.unwrap();
+    if !d.is_object() {
+        return false;
+    }
+    let sid_opt = d.get_str("session_id");
+    if sid_opt.is_none() {
+        return false;
+    }
+    let rurl_opt = d.get_str("resume_gateway_url");
+    mut rurl: str = "wss://gateway.discord.gg";
+    if rurl_opt.is_some() {
+        rurl = rurl_opt.unwrap();
+    }
+    gs.&.set_ready(sid_opt.unwrap(), rurl);
+    return true;
+}
+
+/// Advances the Gateway state machine for one incoming `GatewayPacket`.
+pub proc (gs: &mut GatewaySession) handle_packet(pkt: &GatewayPacket, now_ms: u64): GatewayAction {
+    if pkt.&.seq >= 0 {
+        gs.&.record_seq(pkt.&.seq);
+    }
+
+    if pkt.&.op == GW_HELLO {
+        gs.&.heartbeat_interval_ms = pkt.&.heartbeat_interval_ms;
+        gs.&.last_heartbeat_sent_ms = now_ms;
+        gs.&.awaiting_ack = false;
+        if gs.&.has_session() {
+            return .SendResume;
+        }
+        return .SendIdentify;
+    }
+
+    if pkt.&.op == GW_HEARTBEAT {
+        return .SendHeartbeat;
+    }
+
+    if pkt.&.op == GW_HEARTBEAT_ACK {
+        gs.&.awaiting_ack = false;
+        return .None;
+    }
+
+    if pkt.&.op == GW_RECONNECT {
+        return .ReconnectResume;
+    }
+
+    if pkt.&.op == GW_INVALID_SESSION {
+        if pkt.&.can_resume and gs.&.has_session() {
+            return .ReconnectResume;
+        }
+        gs.&.clear_session();
+        return .ReconnectFresh;
+    }
+
+    if pkt.&.op == GW_DISPATCH {
+        if s.eq(pkt.&.event_name.as_str(), "READY") {
+            let _ = apply_ready_dispatch(gs, pkt.&.raw_json.as_str());
+        }
+        return .None;
+    }
+
+    return .None;
+}
