@@ -1,0 +1,295 @@
+//! Discord Message Components v10: Buttons, String Select Menus, and Action Rows (`tinocord.components`).
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse;
+import .endpoints : SentMessage, path_channel_messages, parse_sent_message;
+
+// Discord API v10 component types
+pub const COMPONENT_ACTION_ROW: i64 = 1;
+pub const COMPONENT_BUTTON: i64 = 2;
+pub const COMPONENT_STRING_SELECT: i64 = 3;
+
+// Discord API v10 button styles
+pub const BTN_PRIMARY: i64 = 1;
+pub const BTN_SECONDARY: i64 = 2;
+pub const BTN_SUCCESS: i64 = 3;
+pub const BTN_DANGER: i64 = 4;
+pub const BTN_LINK: i64 = 5;
+
+/// Interactive button or URL link button.
+pub struct Button {
+    pub style: i64;
+    pub label: String;
+    pub custom_id: String;
+    pub url: String;
+    pub disabled: bool;
+}
+
+pub proc Button.primary(custom_id: str, label: str): Button {
+    return Button {
+        .style = BTN_PRIMARY,
+        .label = String.from_str(label),
+        .custom_id = String.from_str(custom_id),
+        .url = String.init(),
+        .disabled = false,
+    };
+}
+
+pub proc Button.secondary(custom_id: str, label: str): Button {
+    return Button {
+        .style = BTN_SECONDARY,
+        .label = String.from_str(label),
+        .custom_id = String.from_str(custom_id),
+        .url = String.init(),
+        .disabled = false,
+    };
+}
+
+pub proc Button.success(custom_id: str, label: str): Button {
+    return Button {
+        .style = BTN_SUCCESS,
+        .label = String.from_str(label),
+        .custom_id = String.from_str(custom_id),
+        .url = String.init(),
+        .disabled = false,
+    };
+}
+
+pub proc Button.danger(custom_id: str, label: str): Button {
+    return Button {
+        .style = BTN_DANGER,
+        .label = String.from_str(label),
+        .custom_id = String.from_str(custom_id),
+        .url = String.init(),
+        .disabled = false,
+    };
+}
+
+pub proc Button.link(url: str, label: str): Button {
+    return Button {
+        .style = BTN_LINK,
+        .label = String.from_str(label),
+        .custom_id = String.init(),
+        .url = String.from_str(url),
+        .disabled = false,
+    };
+}
+
+pub proc (b: &mut Button) deinit(): void {
+    b.&.label.deinit();
+    b.&.custom_id.deinit();
+    b.&.url.deinit();
+}
+
+pub proc (b: &Button) write_json(w: &mut jw.JsonWriter): void {
+    w.&.begin_object();
+    w.&.field_i64("type", COMPONENT_BUTTON);
+    w.&.field_i64("style", b.&.style);
+    if b.&.label.len() > 0 {
+        w.&.field_str("label", b.&.label.as_str());
+    }
+    if b.&.style == BTN_LINK {
+        w.&.field_str("url", b.&.url.as_str());
+    } else if b.&.custom_id.len() > 0 {
+        w.&.field_str("custom_id", b.&.custom_id.as_str());
+    }
+    if b.&.disabled {
+        w.&.field_bool("disabled", true);
+    }
+    w.&.end_object();
+}
+
+/// Option inside a String Select menu.
+pub struct SelectOption {
+    pub label: String;
+    pub value: String;
+    pub description: String;
+}
+
+/// String Select dropdown component (type 3).
+pub struct StringSelect {
+    pub custom_id: String;
+    pub placeholder: String;
+    pub min_values: i64;
+    pub max_values: i64;
+    pub disabled: bool;
+    options: Vec(SelectOption);
+}
+
+pub proc StringSelect.init(custom_id: str, placeholder: str): StringSelect {
+    return StringSelect {
+        .custom_id = String.from_str(custom_id),
+        .placeholder = String.from_str(placeholder),
+        .min_values = 1,
+        .max_values = 1,
+        .disabled = false,
+        .options = Vec(SelectOption).init(),
+    };
+}
+
+pub proc (sel: &mut StringSelect) deinit(): void {
+    sel.&.custom_id.deinit();
+    sel.&.placeholder.deinit();
+    mut i: usize = 0;
+    let n: usize = sel.&.options.len();
+    let sl = sel.&.options.as_mut_slice();
+    while i < n {
+        sl[i].label.deinit();
+        sl[i].value.deinit();
+        sl[i].description.deinit();
+        i = i + 1;
+    }
+    sel.&.options.deinit();
+}
+
+pub proc (sel: &mut StringSelect) add_option(label: str, value: str, description: str): void {
+    sel.&.options.push(SelectOption {
+        .label = String.from_str(label),
+        .value = String.from_str(value),
+        .description = String.from_str(description),
+    });
+}
+
+pub proc (sel: &StringSelect) write_json(w: &mut jw.JsonWriter): void {
+    w.&.begin_object();
+    w.&.field_i64("type", COMPONENT_STRING_SELECT);
+    w.&.field_str("custom_id", sel.&.custom_id.as_str());
+    if sel.&.placeholder.len() > 0 {
+        w.&.field_str("placeholder", sel.&.placeholder.as_str());
+    }
+    w.&.field_i64("min_values", sel.&.min_values);
+    w.&.field_i64("max_values", sel.&.max_values);
+    if sel.&.disabled {
+        w.&.field_bool("disabled", true);
+    }
+    w.&.key("options");
+    w.&.begin_array();
+    mut i: usize = 0;
+    let n: usize = sel.&.options.len();
+    while i < n {
+        let opt: SelectOption = sel.&.options.at(i);
+        w.&.begin_object();
+        w.&.field_str("label", opt.label.as_str());
+        w.&.field_str("value", opt.value.as_str());
+        if opt.description.len() > 0 {
+            w.&.field_str("description", opt.description.as_str());
+        }
+        w.&.end_object();
+        i = i + 1;
+    }
+    w.&.end_array();
+    w.&.end_object();
+}
+
+/// Action Row container (type 1) holding up to 5 buttons or 1 select menu.
+pub struct ActionRow {
+    buttons: Vec(Button);
+    selects: Vec(StringSelect);
+}
+
+pub proc ActionRow.init(): ActionRow {
+    return ActionRow {
+        .buttons = Vec(Button).init(),
+        .selects = Vec(StringSelect).init(),
+    };
+}
+
+pub proc (row: &mut ActionRow) deinit(): void {
+    mut i: usize = 0;
+    let bn: usize = row.&.buttons.len();
+    let bsl = row.&.buttons.as_mut_slice();
+    while i < bn {
+        bsl[i].deinit();
+        i = i + 1;
+    }
+    row.&.buttons.deinit();
+
+    mut j: usize = 0;
+    let sn: usize = row.&.selects.len();
+    let ssl = row.&.selects.as_mut_slice();
+    while j < sn {
+        ssl[j].deinit();
+        j = j + 1;
+    }
+    row.&.selects.deinit();
+}
+
+pub proc (row: &mut ActionRow) add_button(btn: Button): void {
+    row.&.buttons.push(btn);
+}
+
+pub proc (row: &mut ActionRow) add_string_select(sel: StringSelect): void {
+    row.&.selects.push(sel);
+}
+
+pub proc (row: &ActionRow) write_json(w: &mut jw.JsonWriter): void {
+    w.&.begin_object();
+    w.&.field_i64("type", COMPONENT_ACTION_ROW);
+    w.&.key("components");
+    w.&.begin_array();
+
+    mut i: usize = 0;
+    let bn: usize = row.&.buttons.len();
+    while i < bn {
+        let b: Button = row.&.buttons.at(i);
+        b.write_json(w);
+        i = i + 1;
+    }
+
+    mut j: usize = 0;
+    let sn: usize = row.&.selects.len();
+    while j < sn {
+        let sel: StringSelect = row.&.selects.at(j);
+        sel.write_json(w);
+        j = j + 1;
+    }
+
+    w.&.end_array();
+    w.&.end_object();
+}
+
+pub proc (row: &ActionRow) to_json(): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    row.&.write_json(&mut w);
+    return String.from_str(w.as_str());
+}
+
+/// Builds a `POST /channels/{id}/messages` JSON body with `content` and 1 ActionRow.
+pub proc build_components_message_body(content: str, row: &ActionRow): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    w.key("components");
+    w.begin_array();
+    row.&.write_json(&mut w);
+    w.end_array();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Sends a message with an ActionRow (buttons or select menu) to `channel_id`.
+pub proc send_message_with_row(c: RestClient, channel_id: str, content: str, row: &ActionRow): DiscordErr!SentMessage {
+    mut path: String = path_channel_messages(channel_id);
+    defer path.deinit();
+    mut body: String = build_components_message_body(content, row);
+    defer body.deinit();
+    mut resp: HttpResponse = try c.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if resp.status == 429 {
+        return DiscordErr.RateLimited;
+    }
+    if resp.status == 401 {
+        return DiscordErr.InvalidToken;
+    }
+    if !resp.is_ok() {
+        return DiscordErr.HttpError;
+    }
+    return parse_sent_message(resp.body.as_str());
+}

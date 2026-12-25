@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.1.0 (Phase 11: Live REST + Gateway Bot + Rich Embeds).
+//! Version: 0.1.0 (Phase 12: Live REST + Gateway Bot + Embeds + Components).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -15,3 +15,4 @@ pub import .gateway_session : GatewayAction, GatewaySession, extract_host_from_w
 pub import .events : EventKind, ReadyEvent, MessageEvent, MessageDeleteEvent, ReactionAddEvent, GuildCreateEvent, parse_event_kind, parse_ready, parse_message, parse_message_delete, parse_reaction_add, parse_guild_create;
 pub import .bot : PrefixMatch, BotClient, match_command;
 pub import .embed : COLOR_BLURPLE, COLOR_GREEN, COLOR_YELLOW, COLOR_FUCHSIA, COLOR_RED, EmbedField, Embed, build_embed_message_body, send_embed;
+pub import .components : COMPONENT_ACTION_ROW, COMPONENT_BUTTON, COMPONENT_STRING_SELECT, BTN_PRIMARY, BTN_SECONDARY, BTN_SUCCESS, BTN_DANGER, BTN_LINK, Button, SelectOption, StringSelect, ActionRow, build_components_message_body, send_message_with_row;

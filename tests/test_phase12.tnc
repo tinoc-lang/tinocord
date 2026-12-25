@@ -1,0 +1,63 @@
+//! Phase 12 built-in `#test` suite for tinocord v0.1.0 (Message components).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.string as s;
+import ..src.components as comp;
+import ..src.components : Button, StringSelect, ActionRow;
+
+#test "phase12: action row with primary, danger, and link buttons"
+proc test_button_row(): void {
+    mut row: ActionRow = ActionRow.init();
+    defer row.deinit();
+    row.add_button(Button.primary("btn_ok", "Confirm"));
+    row.add_button(Button.danger("btn_cancel", "Cancel"));
+    row.add_button(Button.link("https://github.com/tinoc-lang/tinocord", "GitHub"));
+
+    mut body: String = comp.build_components_message_body("Pick one:", &row);
+    defer body.deinit();
+
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root = jp.parse(&mut arena, body.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    @assert(s.eq(root.get_str("content").unwrap(), "Pick one:"));
+    let rows = root.get("components").unwrap();
+    @assert(rows.len() == 1);
+    let r0 = rows.at(0).unwrap();
+    @assert(r0.get_i64("type").unwrap() == comp.COMPONENT_ACTION_ROW);
+    let btns = r0.get("components").unwrap();
+    @assert(btns.len() == 3);
+    @assert(btns.at(0).unwrap().get_i64("style").unwrap() == comp.BTN_PRIMARY);
+    @assert(btns.at(2).unwrap().get_i64("style").unwrap() == comp.BTN_LINK);
+}
+
+#test "phase12: action row with string select menu"
+proc test_string_select(): void {
+    mut sel: StringSelect = StringSelect.init("role_pick", "Choose a role");
+    sel.add_option("Tinoc Dev", "dev", "Compiler & stdlib");
+    sel.add_option("Bot Builder", "bot", "tinocord user");
+
+    mut row: ActionRow = ActionRow.init();
+    defer row.deinit();
+    row.add_string_select(sel);
+
+    mut raw: String = row.to_json();
+    defer raw.deinit();
+
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root = jp.parse(&mut arena, raw.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    let items = root.get("components").unwrap();
+    @assert(items.len() == 1);
+    let menu = items.at(0).unwrap();
+    @assert(menu.get_i64("type").unwrap() == comp.COMPONENT_STRING_SELECT);
+    @assert(s.eq(menu.get_str("custom_id").unwrap(), "role_pick"));
+    @assert(menu.get("options").unwrap().len() == 2);
+}
