@@ -1,0 +1,609 @@
+//! Discord API v10 Expressions: Guild Emojis, Application Emojis & Stickers (`tinocord.expressions`).
+//!
+//! Covers:
+//! - Guild Emojis CRUD (`/guilds/{id}/emojis`)
+//! - Application Emojis CRUD (`/applications/{app_id}/emojis`)
+//! - Guild Stickers CRUD (`/guilds/{id}/stickers`) with 512 KiB multipart upload guard
+//! - Standard Sticker Packs (`/sticker-packs`)
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import std.string as s;
+import .error : DiscordErr;
+import .multipart : DEFAULT_MULTIPART_BOUNDARY, guess_content_type, sanitize_filename;
+import .patch : PatchStr, write_patch_str;
+import .rest : RestClient, HttpResponse, RequestOptions, utf8_char_count, map_http_status_err;
+
+// === Constants ===
+
+pub const EMOJI_MIN_NAME_LEN: usize = 2;
+pub const EMOJI_MAX_NAME_LEN: usize = 32;
+
+pub const STICKER_MIN_NAME_LEN: usize = 2;
+pub const STICKER_MAX_NAME_LEN: usize = 30;
+pub const STICKER_MAX_DESC_LEN: usize = 100;
+pub const STICKER_MAX_TAGS_LEN: usize = 200;
+/// Maximum Discord guild sticker file size: 512 KiB.
+pub const STICKER_MAX_FILE_BYTES: usize = 524288;
+
+pub const STICKER_TYPE_STANDARD: u32 = 1;
+pub const STICKER_TYPE_GUILD: u32 = 2;
+
+pub const STICKER_FORMAT_PNG: u32 = 1;
+pub const STICKER_FORMAT_APNG: u32 = 2;
+pub const STICKER_FORMAT_LOTTIE: u32 = 3;
+pub const STICKER_FORMAT_GIF: u32 = 4;
+
+const EMPTY_STR_EXPR: [1]str = [""];
+
+// === Models ===
+
+pub struct EmojiInfo {
+    pub id: String;
+    pub name: String;
+    pub animated: bool;
+    pub available: bool;
+    pub managed: bool;
+    pub require_colons: bool;
+    pub role_count: usize;
+}
+
+pub proc (e: &mut EmojiInfo) deinit(): void {
+    e.&.id.deinit();
+    e.&.name.deinit();
+}
+
+pub struct CreateGuildEmojiOptions {
+    pub name: str;
+    pub image_data_uri: str; // e.g. "data:image/png;base64,..."
+    pub roles: []str;
+}
+
+pub proc CreateGuildEmojiOptions.new(name: str, image_data_uri: str): CreateGuildEmojiOptions {
+    return CreateGuildEmojiOptions {
+        .name = name,
+        .image_data_uri = image_data_uri,
+        .roles = EMPTY_STR_EXPR[0..0],
+    };
+}
+
+pub struct ModifyGuildEmojiOptions {
+    pub name: PatchStr;
+    pub has_roles: bool;
+    pub roles: []str;
+}
+
+pub proc ModifyGuildEmojiOptions.empty(): ModifyGuildEmojiOptions {
+    return ModifyGuildEmojiOptions {
+        .name = PatchStr.unset(),
+        .has_roles = false,
+        .roles = EMPTY_STR_EXPR[0..0],
+    };
+}
+
+pub struct CreateAppEmojiOptions {
+    pub name: str;
+    pub image_data_uri: str;
+}
+
+pub proc CreateAppEmojiOptions.new(name: str, image_data_uri: str): CreateAppEmojiOptions {
+    return CreateAppEmojiOptions {
+        .name = name,
+        .image_data_uri = image_data_uri,
+    };
+}
+
+pub struct StickerInfo {
+    pub id: String;
+    pub guild_id: String;
+    pub name: String;
+    pub description: String;
+    pub tags: String;
+    pub sticker_type: i64;
+    pub format_type: i64;
+    pub available: bool;
+}
+
+pub proc (st: &mut StickerInfo) deinit(): void {
+    st.&.id.deinit();
+    st.&.guild_id.deinit();
+    st.&.name.deinit();
+    st.&.description.deinit();
+    st.&.tags.deinit();
+}
+
+pub struct CreateGuildStickerOptions {
+    pub name: str;
+    pub description: str;
+    pub tags: str;
+    pub filename: str;
+    pub content_type: str;
+    pub file_bytes: []u8;
+}
+
+pub struct ModifyGuildStickerOptions {
+    pub name: PatchStr;
+    pub description: PatchStr;
+    pub tags: PatchStr;
+}
+
+pub proc ModifyGuildStickerOptions.empty(): ModifyGuildStickerOptions {
+    return ModifyGuildStickerOptions {
+        .name = PatchStr.unset(),
+        .description = PatchStr.unset(),
+        .tags = PatchStr.unset(),
+    };
+}
+
+// === Path Builders ===
+
+pub proc path_guild_emojis(guild_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/emojis");
+    return out;
+}
+
+pub proc path_guild_emoji(guild_id: str, emoji_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/emojis/");
+    out.push_str(emoji_id);
+    return out;
+}
+
+pub proc path_app_emojis(app_id: str): String {
+    mut out: String = String.from_str("/applications/");
+    out.push_str(app_id);
+    out.push_str("/emojis");
+    return out;
+}
+
+pub proc path_app_emoji(app_id: str, emoji_id: str): String {
+    mut out: String = String.from_str("/applications/");
+    out.push_str(app_id);
+    out.push_str("/emojis/");
+    out.push_str(emoji_id);
+    return out;
+}
+
+pub proc path_guild_stickers(guild_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/stickers");
+    return out;
+}
+
+pub proc path_guild_sticker(guild_id: str, sticker_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/stickers/");
+    out.push_str(sticker_id);
+    return out;
+}
+
+pub proc path_sticker(sticker_id: str): String {
+    mut out: String = String.from_str("/stickers/");
+    out.push_str(sticker_id);
+    return out;
+}
+
+pub proc path_sticker_packs(): String {
+    return String.from_str("/sticker-packs");
+}
+
+// === Validation & Body Builders ===
+
+pub proc is_valid_emoji_name(name: str): bool {
+    if name.len < EMOJI_MIN_NAME_LEN or name.len > EMOJI_MAX_NAME_LEN {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < name.len {
+        let ch: u8 = name[i];
+        let is_alnum: bool = (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95;
+        if !is_alnum {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub proc build_create_guild_emoji_body(opts: CreateGuildEmojiOptions): DiscordErr!String {
+    if !is_valid_emoji_name(opts.name) {
+        return DiscordErr.InvalidArgument;
+    }
+    if !s.starts_with(opts.image_data_uri, "data:image/") {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.key("name");
+    w.val_str(opts.name);
+    w.key("image");
+    w.val_str(opts.image_data_uri);
+    w.key("roles");
+    w.begin_array();
+    mut i: usize = 0;
+    while i < opts.roles.len {
+        w.val_str(opts.roles[i]);
+        i = i + 1;
+    }
+    w.end_array();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_modify_guild_emoji_body(opts: ModifyGuildEmojiOptions): DiscordErr!String {
+    if opts.name.is_value() and !is_valid_emoji_name(opts.name.value) {
+        return DiscordErr.InvalidArgument;
+    }
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    write_patch_str(&mut w, "name", opts.name);
+    if opts.has_roles {
+        w.key("roles");
+        w.begin_array();
+        mut i: usize = 0;
+        while i < opts.roles.len {
+            w.val_str(opts.roles[i]);
+            i = i + 1;
+        }
+        w.end_array();
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_create_app_emoji_body(opts: CreateAppEmojiOptions): DiscordErr!String {
+    if !is_valid_emoji_name(opts.name) {
+        return DiscordErr.InvalidArgument;
+    }
+    if !s.starts_with(opts.image_data_uri, "data:image/") {
+        return DiscordErr.InvalidArgument;
+    }
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.key("name");
+    w.val_str(opts.name);
+    w.key("image");
+    w.val_str(opts.image_data_uri);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_modify_app_emoji_body(name: str): DiscordErr!String {
+    if !is_valid_emoji_name(name) {
+        return DiscordErr.InvalidArgument;
+    }
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.key("name");
+    w.val_str(name);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a `multipart/form-data` payload for `POST /guilds/{guild_id}/stickers`,
+/// enforcing Discord's name (2..30), description (<=100), tags (1..200), and
+/// 512 KiB file size limits.
+pub proc build_create_guild_sticker_multipart(opts: CreateGuildStickerOptions, boundary: str): DiscordErr!String {
+    let name_len: usize = utf8_char_count(opts.name);
+    if name_len < STICKER_MIN_NAME_LEN or name_len > STICKER_MAX_NAME_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    if utf8_char_count(opts.description) > STICKER_MAX_DESC_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    let tags_len: usize = utf8_char_count(opts.tags);
+    if tags_len == 0 or tags_len > STICKER_MAX_TAGS_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.file_bytes.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.file_bytes.len > STICKER_MAX_FILE_BYTES {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut clean_file: String = sanitize_filename(opts.filename);
+    defer clean_file.deinit();
+    if clean_file.len() == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut bnd: str = boundary;
+    if bnd.len == 0 {
+        bnd = DEFAULT_MULTIPART_BOUNDARY;
+    }
+    mut ct: str = opts.content_type;
+    if ct.len == 0 {
+        ct = guess_content_type(clean_file.as_str());
+    }
+
+    mut body: String = String.with_capacity(opts.file_bytes.len + 512);
+
+    // name
+    body.push_str("--");
+    body.push_str(bnd);
+    body.push_str("\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n");
+    body.push_str(opts.name);
+    body.push_str("\r\n");
+
+    // description
+    body.push_str("--");
+    body.push_str(bnd);
+    body.push_str("\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n");
+    body.push_str(opts.description);
+    body.push_str("\r\n");
+
+    // tags
+    body.push_str("--");
+    body.push_str(bnd);
+    body.push_str("\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\n");
+    body.push_str(opts.tags);
+    body.push_str("\r\n");
+
+    // file
+    body.push_str("--");
+    body.push_str(bnd);
+    body.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+    body.push_str(clean_file.as_str());
+    body.push_str("\"\r\nContent-Type: ");
+    body.push_str(ct);
+    body.push_str("\r\n\r\n");
+
+    mut i: usize = 0;
+    while i < opts.file_bytes.len {
+        body.push_byte(opts.file_bytes[i]);
+        i = i + 1;
+    }
+    body.push_str("\r\n--");
+    body.push_str(bnd);
+    body.push_str("--\r\n");
+
+    return body;
+}
+
+pub proc build_modify_guild_sticker_body(opts: ModifyGuildStickerOptions): DiscordErr!String {
+    if opts.name.is_value() {
+        let nl: usize = utf8_char_count(opts.name.value);
+        if nl < STICKER_MIN_NAME_LEN or nl > STICKER_MAX_NAME_LEN {
+            return DiscordErr.InvalidArgument;
+        }
+    }
+    if opts.description.is_value() and utf8_char_count(opts.description.value) > STICKER_MAX_DESC_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.tags.is_value() {
+        let tl: usize = utf8_char_count(opts.tags.value);
+        if tl == 0 or tl > STICKER_MAX_TAGS_LEN {
+            return DiscordErr.InvalidArgument;
+        }
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    write_patch_str(&mut w, "name", opts.name);
+    write_patch_str(&mut w, "description", opts.description);
+    write_patch_str(&mut w, "tags", opts.tags);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Parsers ===
+
+proc json_str_or_empty_expr(obj: jv.JsonValue, key: str): String {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let s_opt = opt.unwrap().as_str();
+        if s_opt.is_some() {
+            return String.from_str(s_opt.unwrap());
+        }
+    }
+    return String.from_str("");
+}
+
+proc json_i64_or_expr(obj: jv.JsonValue, key: str, fallback: i64): i64 {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let n_opt = opt.unwrap().as_i64();
+        if n_opt.is_some() {
+            return n_opt.unwrap();
+        }
+    }
+    return fallback;
+}
+
+proc json_bool_or_expr(obj: jv.JsonValue, key: str, fallback: bool): bool {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let b_opt = opt.unwrap().as_bool();
+        if b_opt.is_some() {
+            return b_opt.unwrap();
+        }
+    }
+    return fallback;
+}
+
+pub proc parse_emoji(json_str: str): DiscordErr!EmojiInfo {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+
+    let root = jp.parse(&mut arena, json_str) catch {
+        return DiscordErr.JsonError;
+    };
+
+    mut rc: usize = 0;
+    let r_opt = root.get("roles");
+    if r_opt.is_some() {
+        let arr: jv.JsonValue = r_opt.unwrap();
+        if arr.is_array() {
+            rc = arr.len();
+        }
+    }
+
+    return EmojiInfo {
+        .id = json_str_or_empty_expr(root, "id"),
+        .name = json_str_or_empty_expr(root, "name"),
+        .animated = json_bool_or_expr(root, "animated", false),
+        .available = json_bool_or_expr(root, "available", true),
+        .managed = json_bool_or_expr(root, "managed", false),
+        .require_colons = json_bool_or_expr(root, "require_colons", true),
+        .role_count = rc,
+    };
+}
+
+pub proc parse_sticker(json_str: str): DiscordErr!StickerInfo {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+
+    let root = jp.parse(&mut arena, json_str) catch {
+        return DiscordErr.JsonError;
+    };
+
+    return StickerInfo {
+        .id = json_str_or_empty_expr(root, "id"),
+        .guild_id = json_str_or_empty_expr(root, "guild_id"),
+        .name = json_str_or_empty_expr(root, "name"),
+        .description = json_str_or_empty_expr(root, "description"),
+        .tags = json_str_or_empty_expr(root, "tags"),
+        .sticker_type = json_i64_or_expr(root, "type", 0),
+        .format_type = json_i64_or_expr(root, "format_type", 0),
+        .available = json_bool_or_expr(root, "available", true),
+    };
+}
+
+// === High-Level REST Helpers ===
+
+pub proc create_guild_emoji(client: RestClient, guild_id: str, opts: CreateGuildEmojiOptions, audit_reason: str): DiscordErr!EmojiInfo {
+    mut path: String = path_guild_emojis(guild_id);
+    defer path.deinit();
+    mut body: String = try build_create_guild_emoji_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_emoji(resp.body.as_str());
+}
+
+pub proc modify_guild_emoji(client: RestClient, guild_id: str, emoji_id: str, opts: ModifyGuildEmojiOptions, audit_reason: str): DiscordErr!EmojiInfo {
+    mut path: String = path_guild_emoji(guild_id, emoji_id);
+    defer path.deinit();
+    mut body: String = try build_modify_guild_emoji_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_emoji(resp.body.as_str());
+}
+
+pub proc delete_guild_emoji(client: RestClient, guild_id: str, emoji_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_emoji(guild_id, emoji_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+pub proc create_app_emoji(client: RestClient, app_id: str, opts: CreateAppEmojiOptions): DiscordErr!EmojiInfo {
+    mut path: String = path_app_emojis(app_id);
+    defer path.deinit();
+    mut body: String = try build_create_app_emoji_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_emoji(resp.body.as_str());
+}
+
+pub proc modify_app_emoji(client: RestClient, app_id: str, emoji_id: str, name: str): DiscordErr!EmojiInfo {
+    mut path: String = path_app_emoji(app_id, emoji_id);
+    defer path.deinit();
+    mut body: String = try build_modify_app_emoji_body(name);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.patch(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_emoji(resp.body.as_str());
+}
+
+pub proc delete_app_emoji(client: RestClient, app_id: str, emoji_id: str): DiscordErr!void {
+    mut path: String = path_app_emoji(app_id, emoji_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+pub proc create_guild_sticker(client: RestClient, guild_id: str, opts: CreateGuildStickerOptions, audit_reason: str): DiscordErr!StickerInfo {
+    mut path: String = path_guild_stickers(guild_id);
+    defer path.deinit();
+    mut body: String = try build_create_guild_sticker_multipart(opts, DEFAULT_MULTIPART_BOUNDARY);
+    defer body.deinit();
+    mut ct: String = String.from_str("multipart/form-data; boundary=");
+    defer ct.deinit();
+    ct.push_str(DEFAULT_MULTIPART_BOUNDARY);
+    let req_opts: RequestOptions = RequestOptions {
+        .audit_reason = audit_reason,
+        .content_type = ct.as_str(),
+        .extra_headers = "",
+        .use_auth = true,
+    };
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), req_opts);
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sticker(resp.body.as_str());
+}
+
+pub proc modify_guild_sticker(client: RestClient, guild_id: str, sticker_id: str, opts: ModifyGuildStickerOptions, audit_reason: str): DiscordErr!StickerInfo {
+    mut path: String = path_guild_sticker(guild_id, sticker_id);
+    defer path.deinit();
+    mut body: String = try build_modify_guild_sticker_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sticker(resp.body.as_str());
+}
+
+pub proc delete_guild_sticker(client: RestClient, guild_id: str, sticker_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_sticker(guild_id, sticker_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}

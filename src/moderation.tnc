@@ -1,0 +1,1020 @@
+//! Discord API v10 Moderation: Audit Logs, AutoMod & Scheduled Events (`tinocord.moderation`).
+//!
+//! Covers:
+//! - Guild Audit Logs (`GET /guilds/{id}/audit-logs`) with query filters and parser
+//! - AutoMod rules CRUD (`GET/POST/PATCH/DELETE /guilds/{id}/auto-moderation/rules`)
+//!   with trigger metadata, actions, and Discord limit validation
+//! - Guild Scheduled Events CRUD & event users
+//!   (`GET/POST/PATCH/DELETE /guilds/{id}/scheduled-events`) with entity-type validation
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import std.string as s;
+import .error : DiscordErr;
+import .patch : PatchStr, PatchBool, PatchU64, PatchSnowflake, write_patch_str, write_patch_bool, write_patch_u64, write_patch_snowflake;
+import .rest : RestClient, HttpResponse, RequestOptions, utf8_char_count, map_http_status_err;
+
+// === Audit Log Action Types ===
+
+pub const AUDIT_GUILD_UPDATE: i64 = 1;
+pub const AUDIT_CHANNEL_CREATE: i64 = 10;
+pub const AUDIT_CHANNEL_UPDATE: i64 = 11;
+pub const AUDIT_CHANNEL_DELETE: i64 = 12;
+pub const AUDIT_CHANNEL_OVERWRITE_CREATE: i64 = 13;
+pub const AUDIT_CHANNEL_OVERWRITE_UPDATE: i64 = 14;
+pub const AUDIT_CHANNEL_OVERWRITE_DELETE: i64 = 15;
+pub const AUDIT_MEMBER_KICK: i64 = 20;
+pub const AUDIT_MEMBER_PRUNE: i64 = 21;
+pub const AUDIT_MEMBER_BAN_ADD: i64 = 22;
+pub const AUDIT_MEMBER_BAN_REMOVE: i64 = 23;
+pub const AUDIT_MEMBER_UPDATE: i64 = 24;
+pub const AUDIT_MEMBER_ROLE_UPDATE: i64 = 25;
+pub const AUDIT_MEMBER_MOVE: i64 = 26;
+pub const AUDIT_MEMBER_DISCONNECT: i64 = 27;
+pub const AUDIT_BOT_ADD: i64 = 28;
+pub const AUDIT_ROLE_CREATE: i64 = 30;
+pub const AUDIT_ROLE_UPDATE: i64 = 31;
+pub const AUDIT_ROLE_DELETE: i64 = 32;
+pub const AUDIT_INVITE_CREATE: i64 = 40;
+pub const AUDIT_INVITE_UPDATE: i64 = 41;
+pub const AUDIT_INVITE_DELETE: i64 = 42;
+pub const AUDIT_MESSAGE_DELETE: i64 = 72;
+pub const AUDIT_MESSAGE_BULK_DELETE: i64 = 73;
+pub const AUDIT_MESSAGE_PIN: i64 = 74;
+pub const AUDIT_MESSAGE_UNPIN: i64 = 75;
+pub const AUDIT_GUILD_SCHEDULED_EVENT_CREATE: i64 = 100;
+pub const AUDIT_GUILD_SCHEDULED_EVENT_UPDATE: i64 = 101;
+pub const AUDIT_GUILD_SCHEDULED_EVENT_DELETE: i64 = 102;
+pub const AUDIT_THREAD_CREATE: i64 = 110;
+pub const AUDIT_THREAD_UPDATE: i64 = 111;
+pub const AUDIT_THREAD_DELETE: i64 = 112;
+pub const AUDIT_AUTO_MODERATION_RULE_CREATE: i64 = 140;
+pub const AUDIT_AUTO_MODERATION_RULE_UPDATE: i64 = 141;
+pub const AUDIT_AUTO_MODERATION_RULE_DELETE: i64 = 142;
+pub const AUDIT_AUTO_MODERATION_BLOCK_MESSAGE: i64 = 143;
+pub const AUDIT_AUTO_MODERATION_FLAG_TO_CHANNEL: i64 = 144;
+pub const AUDIT_AUTO_MODERATION_USER_COMMUNICATION_DISABLED: i64 = 145;
+
+pub const MAX_AUDIT_LOG_LIMIT: u32 = 100;
+
+// === AutoMod Constants ===
+
+pub const AUTOMOD_EVENT_MESSAGE_SEND: u32 = 1;
+pub const AUTOMOD_EVENT_MEMBER_UPDATE: u32 = 2;
+
+pub const AUTOMOD_TRIGGER_KEYWORD: u32 = 1;
+pub const AUTOMOD_TRIGGER_SPAM: u32 = 3;
+pub const AUTOMOD_TRIGGER_KEYWORD_PRESET: u32 = 4;
+pub const AUTOMOD_TRIGGER_MENTION_SPAM: u32 = 5;
+pub const AUTOMOD_TRIGGER_MEMBER_PROFILE: u32 = 6;
+
+pub const AUTOMOD_PRESET_PROFANITY: u32 = 1;
+pub const AUTOMOD_PRESET_SEXUAL_CONTENT: u32 = 2;
+pub const AUTOMOD_PRESET_SLURS: u32 = 3;
+
+pub const AUTOMOD_ACTION_BLOCK_MESSAGE: u32 = 1;
+pub const AUTOMOD_ACTION_SEND_ALERT_MESSAGE: u32 = 2;
+pub const AUTOMOD_ACTION_TIMEOUT: u32 = 3;
+pub const AUTOMOD_ACTION_BLOCK_MEMBER_INTERACTION: u32 = 4;
+
+pub const AUTOMOD_MAX_RULE_NAME_LEN: usize = 100;
+pub const AUTOMOD_MAX_CUSTOM_MESSAGE_LEN: usize = 150;
+pub const AUTOMOD_MAX_TIMEOUT_SECONDS: u32 = 2419200; // 4 weeks
+pub const AUTOMOD_MAX_MENTION_LIMIT: u32 = 50;
+pub const AUTOMOD_MAX_KEYWORD_FILTER: usize = 1000;
+pub const AUTOMOD_MAX_REGEX_PATTERNS: usize = 10;
+pub const AUTOMOD_MAX_EXEMPT_ROLES: usize = 20;
+pub const AUTOMOD_MAX_EXEMPT_CHANNELS: usize = 50;
+
+// === Scheduled Event Constants ===
+
+pub const SCHEDULED_EVENT_PRIVACY_GUILD_ONLY: u32 = 2;
+
+pub const SCHEDULED_EVENT_STATUS_SCHEDULED: u32 = 1;
+pub const SCHEDULED_EVENT_STATUS_ACTIVE: u32 = 2;
+pub const SCHEDULED_EVENT_STATUS_COMPLETED: u32 = 3;
+pub const SCHEDULED_EVENT_STATUS_CANCELED: u32 = 4;
+
+pub const SCHEDULED_EVENT_ENTITY_STAGE: u32 = 1;
+pub const SCHEDULED_EVENT_ENTITY_VOICE: u32 = 2;
+pub const SCHEDULED_EVENT_ENTITY_EXTERNAL: u32 = 3;
+
+pub const SCHEDULED_EVENT_MAX_NAME_LEN: usize = 100;
+pub const SCHEDULED_EVENT_MAX_DESC_LEN: usize = 1000;
+pub const SCHEDULED_EVENT_MAX_LOCATION_LEN: usize = 100;
+pub const SCHEDULED_EVENT_MAX_USERS_LIMIT: u32 = 100;
+
+const EMPTY_STR_MOD: [1]str = [""];
+const EMPTY_U32_MOD: [1]u32 = [0];
+
+// === Audit Log Models & Query ===
+
+pub struct AuditLogQuery {
+    pub user_id: str;
+    pub action_type: i64; // -1 when omitted
+    pub before: str;
+    pub after: str;
+    pub limit: u32; // 0 => default (50), max 100
+}
+
+pub proc AuditLogQuery.empty(): AuditLogQuery {
+    return AuditLogQuery {
+        .user_id = "",
+        .action_type = -1,
+        .before = "",
+        .after = "",
+        .limit = 0,
+    };
+}
+
+pub struct AuditLogEntry {
+    pub id: String;
+    pub target_id: String;
+    pub user_id: String;
+    pub action_type: i64;
+    pub reason: String;
+    pub change_count: usize;
+}
+
+pub proc (e: &mut AuditLogEntry) deinit(): void {
+    e.&.id.deinit();
+    e.&.target_id.deinit();
+    e.&.user_id.deinit();
+    e.&.reason.deinit();
+}
+
+pub struct AuditLogPage {
+    pub entries: Vec(AuditLogEntry);
+}
+
+pub proc (p: &mut AuditLogPage) deinit(): void {
+    mut i: usize = 0;
+    while i < p.&.entries.len() {
+        mut e = p.&.entries.at(i);
+        e.deinit();
+        i = i + 1;
+    }
+    p.&.entries.deinit();
+}
+
+// === AutoMod Models & Builders ===
+
+pub struct AutoModTriggerMetadata {
+    pub keyword_filter: []str;
+    pub regex_patterns: []str;
+    pub presets: []u32;
+    pub allow_list: []str;
+    pub mention_total_limit: u32; // 0 when omitted
+    pub mention_raid_protection_enabled: bool;
+    pub has_mention_raid_protection: bool;
+}
+
+pub proc AutoModTriggerMetadata.empty(): AutoModTriggerMetadata {
+    return AutoModTriggerMetadata {
+        .keyword_filter = EMPTY_STR_MOD[0..0],
+        .regex_patterns = EMPTY_STR_MOD[0..0],
+        .presets = EMPTY_U32_MOD[0..0],
+        .allow_list = EMPTY_STR_MOD[0..0],
+        .mention_total_limit = 0,
+        .mention_raid_protection_enabled = false,
+        .has_mention_raid_protection = false,
+    };
+}
+
+pub struct AutoModAction {
+    pub action_type: u32;
+    pub channel_id: str;
+    pub duration_seconds: u32;
+    pub custom_message: str;
+}
+
+pub proc AutoModAction.block(custom_message: str): AutoModAction {
+    return AutoModAction {
+        .action_type = AUTOMOD_ACTION_BLOCK_MESSAGE,
+        .channel_id = "",
+        .duration_seconds = 0,
+        .custom_message = custom_message,
+    };
+}
+
+pub proc AutoModAction.alert(channel_id: str): AutoModAction {
+    return AutoModAction {
+        .action_type = AUTOMOD_ACTION_SEND_ALERT_MESSAGE,
+        .channel_id = channel_id,
+        .duration_seconds = 0,
+        .custom_message = "",
+    };
+}
+
+pub proc AutoModAction.timeout(duration_seconds: u32): AutoModAction {
+    return AutoModAction {
+        .action_type = AUTOMOD_ACTION_TIMEOUT,
+        .channel_id = "",
+        .duration_seconds = duration_seconds,
+        .custom_message = "",
+    };
+}
+
+pub proc AutoModAction.block_member_interaction(): AutoModAction {
+    return AutoModAction {
+        .action_type = AUTOMOD_ACTION_BLOCK_MEMBER_INTERACTION,
+        .channel_id = "",
+        .duration_seconds = 0,
+        .custom_message = "",
+    };
+}
+
+const EMPTY_AUTOMOD_ACTION: [1]AutoModAction = [
+    AutoModAction {
+        .action_type = AUTOMOD_ACTION_BLOCK_MESSAGE,
+        .channel_id = "",
+        .duration_seconds = 0,
+        .custom_message = "",
+},
+];
+
+pub struct CreateAutoModRuleOptions {
+    pub name: str;
+    pub event_type: u32;
+    pub trigger_type: u32;
+    pub trigger_metadata: AutoModTriggerMetadata;
+    pub actions: []AutoModAction;
+    pub enabled: bool;
+    pub exempt_roles: []str;
+    pub exempt_channels: []str;
+}
+
+pub proc CreateAutoModRuleOptions.new(name: str, event_type: u32, trigger_type: u32, actions: []AutoModAction): CreateAutoModRuleOptions {
+    return CreateAutoModRuleOptions {
+        .name = name,
+        .event_type = event_type,
+        .trigger_type = trigger_type,
+        .trigger_metadata = AutoModTriggerMetadata.empty(),
+        .actions = actions,
+        .enabled = true,
+        .exempt_roles = EMPTY_STR_MOD[0..0],
+        .exempt_channels = EMPTY_STR_MOD[0..0],
+    };
+}
+
+pub struct ModifyAutoModRuleOptions {
+    pub name: PatchStr;
+    pub event_type: PatchU64;
+    pub enabled: PatchBool;
+    pub has_actions: bool;
+    pub actions: []AutoModAction;
+    pub has_trigger_metadata: bool;
+    pub trigger_metadata: AutoModTriggerMetadata;
+}
+
+pub proc ModifyAutoModRuleOptions.empty(): ModifyAutoModRuleOptions {
+    return ModifyAutoModRuleOptions {
+        .name = PatchStr.unset(),
+        .event_type = PatchU64.unset(),
+        .enabled = PatchBool.unset(),
+        .has_actions = false,
+        .actions = EMPTY_AUTOMOD_ACTION[0..0],
+        .has_trigger_metadata = false,
+        .trigger_metadata = AutoModTriggerMetadata.empty(),
+    };
+}
+
+pub struct AutoModRuleInfo {
+    pub id: String;
+    pub guild_id: String;
+    pub name: String;
+    pub creator_id: String;
+    pub event_type: i64;
+    pub trigger_type: i64;
+    pub enabled: bool;
+    pub action_count: usize;
+}
+
+pub proc (r: &mut AutoModRuleInfo) deinit(): void {
+    r.&.id.deinit();
+    r.&.guild_id.deinit();
+    r.&.name.deinit();
+    r.&.creator_id.deinit();
+}
+
+// === Scheduled Event Models & Builders ===
+
+pub struct CreateScheduledEventOptions {
+    pub name: str;
+    pub privacy_level: u32;
+    pub scheduled_start_time: str; // ISO8601 timestamp
+    pub scheduled_end_time: str; // required for external events
+    pub description: str;
+    pub entity_type: u32;
+    pub channel_id: str; // required for stage/voice events
+    pub location: str; // required for external events
+    pub image: str; // optional data URI
+}
+
+pub proc CreateScheduledEventOptions.stage(name: str, channel_id: str, start_iso: str): CreateScheduledEventOptions {
+    return CreateScheduledEventOptions {
+        .name = name,
+        .privacy_level = SCHEDULED_EVENT_PRIVACY_GUILD_ONLY,
+        .scheduled_start_time = start_iso,
+        .scheduled_end_time = "",
+        .description = "",
+        .entity_type = SCHEDULED_EVENT_ENTITY_STAGE,
+        .channel_id = channel_id,
+        .location = "",
+        .image = "",
+    };
+}
+
+pub proc CreateScheduledEventOptions.voice(name: str, channel_id: str, start_iso: str): CreateScheduledEventOptions {
+    return CreateScheduledEventOptions {
+        .name = name,
+        .privacy_level = SCHEDULED_EVENT_PRIVACY_GUILD_ONLY,
+        .scheduled_start_time = start_iso,
+        .scheduled_end_time = "",
+        .description = "",
+        .entity_type = SCHEDULED_EVENT_ENTITY_VOICE,
+        .channel_id = channel_id,
+        .location = "",
+        .image = "",
+    };
+}
+
+pub proc CreateScheduledEventOptions.external(name: str, location: str, start_iso: str, end_iso: str): CreateScheduledEventOptions {
+    return CreateScheduledEventOptions {
+        .name = name,
+        .privacy_level = SCHEDULED_EVENT_PRIVACY_GUILD_ONLY,
+        .scheduled_start_time = start_iso,
+        .scheduled_end_time = end_iso,
+        .description = "",
+        .entity_type = SCHEDULED_EVENT_ENTITY_EXTERNAL,
+        .channel_id = "",
+        .location = location,
+        .image = "",
+    };
+}
+
+pub struct ModifyScheduledEventOptions {
+    pub channel_id: PatchSnowflake;
+    pub name: PatchStr;
+    pub description: PatchStr;
+    pub scheduled_start_time: PatchStr;
+    pub scheduled_end_time: PatchStr;
+    pub entity_type: PatchU64;
+    pub status: PatchU64;
+    pub location: PatchStr;
+}
+
+pub proc ModifyScheduledEventOptions.empty(): ModifyScheduledEventOptions {
+    return ModifyScheduledEventOptions {
+        .channel_id = PatchSnowflake.unset(),
+        .name = PatchStr.unset(),
+        .description = PatchStr.unset(),
+        .scheduled_start_time = PatchStr.unset(),
+        .scheduled_end_time = PatchStr.unset(),
+        .entity_type = PatchU64.unset(),
+        .status = PatchU64.unset(),
+        .location = PatchStr.unset(),
+    };
+}
+
+pub struct ScheduledEventInfo {
+    pub id: String;
+    pub guild_id: String;
+    pub channel_id: String;
+    pub name: String;
+    pub description: String;
+    pub scheduled_start_time: String;
+    pub scheduled_end_time: String;
+    pub entity_type: i64;
+    pub status: i64;
+    pub location: String;
+    pub user_count: i64;
+}
+
+pub proc (ev: &mut ScheduledEventInfo) deinit(): void {
+    ev.&.id.deinit();
+    ev.&.guild_id.deinit();
+    ev.&.channel_id.deinit();
+    ev.&.name.deinit();
+    ev.&.description.deinit();
+    ev.&.scheduled_start_time.deinit();
+    ev.&.scheduled_end_time.deinit();
+    ev.&.location.deinit();
+}
+
+// === Path Builders ===
+
+pub proc path_guild_audit_logs(guild_id: str, q: AuditLogQuery): DiscordErr!String {
+    if q.limit > MAX_AUDIT_LOG_LIMIT {
+        return DiscordErr.InvalidArgument;
+    }
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/audit-logs");
+    mut sep: str = "?";
+    if q.user_id.len > 0 {
+        out.push_str(sep);
+        out.push_str("user_id=");
+        out.push_str(q.user_id);
+        sep = "&";
+    }
+    if q.action_type >= 0 {
+        out.push_str(sep);
+        out.push_str("action_type=");
+        out.push_i64(q.action_type);
+        sep = "&";
+    }
+    if q.before.len > 0 {
+        out.push_str(sep);
+        out.push_str("before=");
+        out.push_str(q.before);
+        sep = "&";
+    }
+    if q.after.len > 0 {
+        out.push_str(sep);
+        out.push_str("after=");
+        out.push_str(q.after);
+        sep = "&";
+    }
+    if q.limit > 0 {
+        out.push_str(sep);
+        out.push_str("limit=");
+        out.push_u64(@cast(u64, q.limit));
+    }
+    return out;
+}
+
+pub proc path_automod_rules(guild_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/auto-moderation/rules");
+    return out;
+}
+
+pub proc path_automod_rule(guild_id: str, rule_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/auto-moderation/rules/");
+    out.push_str(rule_id);
+    return out;
+}
+
+pub proc path_scheduled_events(guild_id: str, with_user_count: bool): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/scheduled-events");
+    if with_user_count {
+        out.push_str("?with_user_count=true");
+    }
+    return out;
+}
+
+pub proc path_scheduled_event(guild_id: str, event_id: str): String {
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/scheduled-events/");
+    out.push_str(event_id);
+    return out;
+}
+
+pub proc path_scheduled_event_users(guild_id: str, event_id: str, limit: u32, with_member: bool, before: str, after: str): DiscordErr!String {
+    if limit > SCHEDULED_EVENT_MAX_USERS_LIMIT {
+        return DiscordErr.InvalidArgument;
+    }
+    mut out: String = String.from_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/scheduled-events/");
+    out.push_str(event_id);
+    out.push_str("/users");
+    mut sep: str = "?";
+    if limit > 0 {
+        out.push_str(sep);
+        out.push_str("limit=");
+        out.push_u64(@cast(u64, limit));
+        sep = "&";
+    }
+    if with_member {
+        out.push_str(sep);
+        out.push_str("with_member=true");
+        sep = "&";
+    }
+    if before.len > 0 {
+        out.push_str(sep);
+        out.push_str("before=");
+        out.push_str(before);
+        sep = "&";
+    }
+    if after.len > 0 {
+        out.push_str(sep);
+        out.push_str("after=");
+        out.push_str(after);
+    }
+    return out;
+}
+
+// === Validation & JSON Serialization ===
+
+proc write_automod_trigger_metadata(w: &mut jw.JsonWriter, meta: AutoModTriggerMetadata): DiscordErr!void {
+    if meta.keyword_filter.len > AUTOMOD_MAX_KEYWORD_FILTER {
+        return DiscordErr.InvalidArgument;
+    }
+    if meta.regex_patterns.len > AUTOMOD_MAX_REGEX_PATTERNS {
+        return DiscordErr.InvalidArgument;
+    }
+    if meta.mention_total_limit > AUTOMOD_MAX_MENTION_LIMIT {
+        return DiscordErr.InvalidArgument;
+    }
+    w.&.begin_object();
+    if meta.keyword_filter.len > 0 {
+        w.&.key("keyword_filter");
+        w.&.begin_array();
+        mut i: usize = 0;
+        while i < meta.keyword_filter.len {
+            w.&.val_str(meta.keyword_filter[i]);
+            i = i + 1;
+        }
+        w.&.end_array();
+    }
+    if meta.regex_patterns.len > 0 {
+        w.&.key("regex_patterns");
+        w.&.begin_array();
+        mut i: usize = 0;
+        while i < meta.regex_patterns.len {
+            w.&.val_str(meta.regex_patterns[i]);
+            i = i + 1;
+        }
+        w.&.end_array();
+    }
+    if meta.presets.len > 0 {
+        w.&.key("presets");
+        w.&.begin_array();
+        mut i: usize = 0;
+        while i < meta.presets.len {
+            w.&.val_u64(@cast(u64, meta.presets[i]));
+            i = i + 1;
+        }
+        w.&.end_array();
+    }
+    if meta.allow_list.len > 0 {
+        w.&.key("allow_list");
+        w.&.begin_array();
+        mut i: usize = 0;
+        while i < meta.allow_list.len {
+            w.&.val_str(meta.allow_list[i]);
+            i = i + 1;
+        }
+        w.&.end_array();
+    }
+    if meta.mention_total_limit > 0 {
+        w.&.key("mention_total_limit");
+        w.&.val_u64(@cast(u64, meta.mention_total_limit));
+    }
+    if meta.has_mention_raid_protection {
+        w.&.key("mention_raid_protection_enabled");
+        w.&.val_bool(meta.mention_raid_protection_enabled);
+    }
+    w.&.end_object();
+}
+
+proc write_automod_actions(w: &mut jw.JsonWriter, actions: []AutoModAction): DiscordErr!void {
+    if actions.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    w.&.begin_array();
+    mut i: usize = 0;
+    while i < actions.len {
+        let a: AutoModAction = actions[i];
+        if a.action_type < AUTOMOD_ACTION_BLOCK_MESSAGE or a.action_type > AUTOMOD_ACTION_BLOCK_MEMBER_INTERACTION {
+            return DiscordErr.InvalidArgument;
+        }
+        if a.action_type == AUTOMOD_ACTION_BLOCK_MESSAGE and utf8_char_count(a.custom_message) > AUTOMOD_MAX_CUSTOM_MESSAGE_LEN {
+            return DiscordErr.InvalidArgument;
+        }
+        if a.action_type == AUTOMOD_ACTION_SEND_ALERT_MESSAGE and a.channel_id.len == 0 {
+            return DiscordErr.InvalidArgument;
+        }
+        if a.action_type == AUTOMOD_ACTION_TIMEOUT {
+            if a.duration_seconds == 0 or a.duration_seconds > AUTOMOD_MAX_TIMEOUT_SECONDS {
+                return DiscordErr.InvalidArgument;
+            }
+        }
+        w.&.begin_object();
+        w.&.key("type");
+        w.&.val_u64(@cast(u64, a.action_type));
+        let has_meta: bool = (a.action_type == AUTOMOD_ACTION_BLOCK_MESSAGE and a.custom_message.len > 0) or (a.action_type == AUTOMOD_ACTION_SEND_ALERT_MESSAGE) or (a.action_type == AUTOMOD_ACTION_TIMEOUT);
+        if has_meta {
+            w.&.key("metadata");
+            w.&.begin_object();
+            if a.action_type == AUTOMOD_ACTION_BLOCK_MESSAGE and a.custom_message.len > 0 {
+                w.&.key("custom_message");
+                w.&.val_str(a.custom_message);
+            }
+            if a.action_type == AUTOMOD_ACTION_SEND_ALERT_MESSAGE {
+                w.&.key("channel_id");
+                w.&.val_str(a.channel_id);
+            }
+            if a.action_type == AUTOMOD_ACTION_TIMEOUT {
+                w.&.key("duration_seconds");
+                w.&.val_u64(@cast(u64, a.duration_seconds));
+            }
+            w.&.end_object();
+        }
+        w.&.end_object();
+        i = i + 1;
+    }
+    w.&.end_array();
+}
+
+pub proc build_create_automod_rule_body(opts: CreateAutoModRuleOptions): DiscordErr!String {
+    let name_len: usize = utf8_char_count(opts.name);
+    if name_len == 0 or name_len > AUTOMOD_MAX_RULE_NAME_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.event_type != AUTOMOD_EVENT_MESSAGE_SEND and opts.event_type != AUTOMOD_EVENT_MEMBER_UPDATE {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.exempt_roles.len > AUTOMOD_MAX_EXEMPT_ROLES or opts.exempt_channels.len > AUTOMOD_MAX_EXEMPT_CHANNELS {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.key("name");
+    w.val_str(opts.name);
+    w.key("event_type");
+    w.val_u64(@cast(u64, opts.event_type));
+    w.key("trigger_type");
+    w.val_u64(@cast(u64, opts.trigger_type));
+
+    w.key("trigger_metadata");
+    try write_automod_trigger_metadata(&mut w, opts.trigger_metadata);
+
+    w.key("actions");
+    try write_automod_actions(&mut w, opts.actions);
+
+    w.key("enabled");
+    w.val_bool(opts.enabled);
+
+    if opts.exempt_roles.len > 0 {
+        w.key("exempt_roles");
+        w.begin_array();
+        mut i: usize = 0;
+        while i < opts.exempt_roles.len {
+            w.val_str(opts.exempt_roles[i]);
+            i = i + 1;
+        }
+        w.end_array();
+    }
+    if opts.exempt_channels.len > 0 {
+        w.key("exempt_channels");
+        w.begin_array();
+        mut i: usize = 0;
+        while i < opts.exempt_channels.len {
+            w.val_str(opts.exempt_channels[i]);
+            i = i + 1;
+        }
+        w.end_array();
+    }
+
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_modify_automod_rule_body(opts: ModifyAutoModRuleOptions): DiscordErr!String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    write_patch_str(&mut w, "name", opts.name);
+    write_patch_u64(&mut w, "event_type", opts.event_type);
+    write_patch_bool(&mut w, "enabled", opts.enabled);
+    if opts.has_trigger_metadata {
+        w.key("trigger_metadata");
+        try write_automod_trigger_metadata(&mut w, opts.trigger_metadata);
+    }
+    if opts.has_actions {
+        w.key("actions");
+        try write_automod_actions(&mut w, opts.actions);
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_create_scheduled_event_body(opts: CreateScheduledEventOptions): DiscordErr!String {
+    let name_len: usize = utf8_char_count(opts.name);
+    if name_len == 0 or name_len > SCHEDULED_EVENT_MAX_NAME_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    if utf8_char_count(opts.description) > SCHEDULED_EVENT_MAX_DESC_LEN {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.scheduled_start_time.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if opts.entity_type == SCHEDULED_EVENT_ENTITY_STAGE or opts.entity_type == SCHEDULED_EVENT_ENTITY_VOICE {
+        if opts.channel_id.len == 0 {
+            return DiscordErr.InvalidArgument;
+        }
+    } else if opts.entity_type == SCHEDULED_EVENT_ENTITY_EXTERNAL {
+        let loc_len: usize = utf8_char_count(opts.location);
+        if loc_len == 0 or loc_len > SCHEDULED_EVENT_MAX_LOCATION_LEN {
+            return DiscordErr.InvalidArgument;
+        }
+        if opts.scheduled_end_time.len == 0 {
+            return DiscordErr.InvalidArgument;
+        }
+    } else {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.key("name");
+    w.val_str(opts.name);
+    w.key("privacy_level");
+    mut priv_lvl: u32 = opts.privacy_level;
+    if priv_lvl == 0 {
+        priv_lvl = SCHEDULED_EVENT_PRIVACY_GUILD_ONLY;
+    }
+    w.val_u64(@cast(u64, priv_lvl));
+    w.key("scheduled_start_time");
+    w.val_str(opts.scheduled_start_time);
+    if opts.scheduled_end_time.len > 0 {
+        w.key("scheduled_end_time");
+        w.val_str(opts.scheduled_end_time);
+    }
+    if opts.description.len > 0 {
+        w.key("description");
+        w.val_str(opts.description);
+    }
+    w.key("entity_type");
+    w.val_u64(@cast(u64, opts.entity_type));
+    if opts.channel_id.len > 0 {
+        w.key("channel_id");
+        w.val_str(opts.channel_id);
+    }
+    if opts.entity_type == SCHEDULED_EVENT_ENTITY_EXTERNAL {
+        w.key("entity_metadata");
+        w.begin_object();
+        w.key("location");
+        w.val_str(opts.location);
+        w.end_object();
+    }
+    if opts.image.len > 0 {
+        w.key("image");
+        w.val_str(opts.image);
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_modify_scheduled_event_body(opts: ModifyScheduledEventOptions): DiscordErr!String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    write_patch_snowflake(&mut w, "channel_id", opts.channel_id);
+    write_patch_str(&mut w, "name", opts.name);
+    write_patch_str(&mut w, "description", opts.description);
+    write_patch_str(&mut w, "scheduled_start_time", opts.scheduled_start_time);
+    write_patch_str(&mut w, "scheduled_end_time", opts.scheduled_end_time);
+    write_patch_u64(&mut w, "entity_type", opts.entity_type);
+    write_patch_u64(&mut w, "status", opts.status);
+    if opts.location.is_value() {
+        w.key("entity_metadata");
+        w.begin_object();
+        w.key("location");
+        w.val_str(opts.location.value);
+        w.end_object();
+    } else if opts.location.is_null() {
+        w.key("entity_metadata");
+        w.val_null();
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Parsers ===
+
+proc json_str_or_empty(obj: jv.JsonValue, key: str): String {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let s_opt = opt.unwrap().as_str();
+        if s_opt.is_some() {
+            return String.from_str(s_opt.unwrap());
+        }
+    }
+    return String.from_str("");
+}
+
+proc json_i64_or(obj: jv.JsonValue, key: str, fallback: i64): i64 {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let n_opt = opt.unwrap().as_i64();
+        if n_opt.is_some() {
+            return n_opt.unwrap();
+        }
+    }
+    return fallback;
+}
+
+proc json_bool_or(obj: jv.JsonValue, key: str, fallback: bool): bool {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let b_opt = opt.unwrap().as_bool();
+        if b_opt.is_some() {
+            return b_opt.unwrap();
+        }
+    }
+    return fallback;
+}
+
+pub proc parse_audit_log_page(json_str: str): DiscordErr!AuditLogPage {
+    mut arena: Arena = Arena.create(kb(128));
+    defer arena.destroy();
+
+    let root = jp.parse(&mut arena, json_str) catch {
+        return DiscordErr.JsonError;
+    };
+
+    mut entries: Vec(AuditLogEntry) = Vec(AuditLogEntry).init();
+    let list_opt = root.get("audit_log_entries");
+    if list_opt.is_some() {
+        let arr: jv.JsonValue = list_opt.unwrap();
+        if arr.is_array() {
+            mut i: usize = 0;
+            while i < arr.len() {
+                let el = arr.at(i);
+                if el.is_some() {
+                    let item: jv.JsonValue = el.unwrap();
+                    mut ch_count: usize = 0;
+                    let ch_opt = item.get("changes");
+                    if ch_opt.is_some() {
+                        let ch_arr: jv.JsonValue = ch_opt.unwrap();
+                        if ch_arr.is_array() {
+                            ch_count = ch_arr.len();
+                        }
+                    }
+                    entries.push(AuditLogEntry {
+                            .id = json_str_or_empty(item, "id"),
+                            .target_id = json_str_or_empty(item, "target_id"),
+                            .user_id = json_str_or_empty(item, "user_id"),
+                            .action_type = json_i64_or(item, "action_type", 0),
+                            .reason = json_str_or_empty(item, "reason"),
+                            .change_count = ch_count,
+                    });
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return AuditLogPage { .entries = entries };
+}
+
+pub proc parse_automod_rule(json_str: str): DiscordErr!AutoModRuleInfo {
+    mut arena: Arena = Arena.create(kb(64));
+    defer arena.destroy();
+
+    let root = jp.parse(&mut arena, json_str) catch {
+        return DiscordErr.JsonError;
+    };
+    mut act_count: usize = 0;
+    let act_opt = root.get("actions");
+    if act_opt.is_some() {
+        let arr: jv.JsonValue = act_opt.unwrap();
+        if arr.is_array() {
+            act_count = arr.len();
+        }
+    }
+    return AutoModRuleInfo {
+        .id = json_str_or_empty(root, "id"),
+        .guild_id = json_str_or_empty(root, "guild_id"),
+        .name = json_str_or_empty(root, "name"),
+        .creator_id = json_str_or_empty(root, "creator_id"),
+        .event_type = json_i64_or(root, "event_type", 0),
+        .trigger_type = json_i64_or(root, "trigger_type", 0),
+        .enabled = json_bool_or(root, "enabled", false),
+        .action_count = act_count,
+    };
+}
+
+pub proc parse_scheduled_event(json_str: str): DiscordErr!ScheduledEventInfo {
+    mut arena: Arena = Arena.create(kb(64));
+    defer arena.destroy();
+
+    let root = jp.parse(&mut arena, json_str) catch {
+        return DiscordErr.JsonError;
+    };
+    mut loc: String = String.from_str("");
+    let meta_opt = root.get("entity_metadata");
+    if meta_opt.is_some() {
+        loc.deinit();
+        loc = json_str_or_empty(meta_opt.unwrap(), "location");
+    }
+    return ScheduledEventInfo {
+        .id = json_str_or_empty(root, "id"),
+        .guild_id = json_str_or_empty(root, "guild_id"),
+        .channel_id = json_str_or_empty(root, "channel_id"),
+        .name = json_str_or_empty(root, "name"),
+        .description = json_str_or_empty(root, "description"),
+        .scheduled_start_time = json_str_or_empty(root, "scheduled_start_time"),
+        .scheduled_end_time = json_str_or_empty(root, "scheduled_end_time"),
+        .entity_type = json_i64_or(root, "entity_type", 0),
+        .status = json_i64_or(root, "status", 0),
+        .location = loc,
+        .user_count = json_i64_or(root, "user_count", 0),
+    };
+}
+
+// === High-Level REST Helpers ===
+
+pub proc get_guild_audit_logs(client: RestClient, guild_id: str, q: AuditLogQuery): DiscordErr!AuditLogPage {
+    mut path: String = try path_guild_audit_logs(guild_id, q);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_audit_log_page(resp.body.as_str());
+}
+
+pub proc create_automod_rule(client: RestClient, guild_id: str, opts: CreateAutoModRuleOptions, audit_reason: str): DiscordErr!AutoModRuleInfo {
+    mut path: String = path_automod_rules(guild_id);
+    defer path.deinit();
+    mut body: String = try build_create_automod_rule_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_automod_rule(resp.body.as_str());
+}
+
+pub proc modify_automod_rule(client: RestClient, guild_id: str, rule_id: str, opts: ModifyAutoModRuleOptions, audit_reason: str): DiscordErr!AutoModRuleInfo {
+    mut path: String = path_automod_rule(guild_id, rule_id);
+    defer path.deinit();
+    mut body: String = try build_modify_automod_rule_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_automod_rule(resp.body.as_str());
+}
+
+pub proc delete_automod_rule(client: RestClient, guild_id: str, rule_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_automod_rule(guild_id, rule_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+pub proc create_scheduled_event(client: RestClient, guild_id: str, opts: CreateScheduledEventOptions, audit_reason: str): DiscordErr!ScheduledEventInfo {
+    mut path: String = path_scheduled_events(guild_id, false);
+    defer path.deinit();
+    mut body: String = try build_create_scheduled_event_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_scheduled_event(resp.body.as_str());
+}
+
+pub proc modify_scheduled_event(client: RestClient, guild_id: str, event_id: str, opts: ModifyScheduledEventOptions, audit_reason: str): DiscordErr!ScheduledEventInfo {
+    mut path: String = path_scheduled_event(guild_id, event_id);
+    defer path.deinit();
+    mut body: String = try build_modify_scheduled_event_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_scheduled_event(resp.body.as_str());
+}
+
+pub proc delete_scheduled_event(client: RestClient, guild_id: str, event_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_scheduled_event(guild_id, event_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}

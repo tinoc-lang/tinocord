@@ -1,0 +1,261 @@
+//! Phase 10 (v0.2.0) built-in `#test` suite for tinocord:
+//! Moderation (Audit Logs, AutoMod, Scheduled Events) & Expressions (Guild/App Emojis, Stickers).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.patch : PatchBool, PatchStr;
+import ..src.moderation as md;
+import ..src.moderation : AuditLogQuery, AutoModAction, CreateAutoModRuleOptions, ModifyAutoModRuleOptions, CreateScheduledEventOptions, ModifyScheduledEventOptions, AUDIT_MEMBER_BAN_ADD, AUTOMOD_EVENT_MESSAGE_SEND, AUTOMOD_TRIGGER_KEYWORD, AUTOMOD_TRIGGER_SPAM;
+import ..src.expressions as ex;
+import ..src.expressions : CreateGuildEmojiOptions, CreateAppEmojiOptions, CreateGuildStickerOptions, ModifyGuildStickerOptions;
+
+proc audit_path_fails(guild_id: str, q: AuditLogQuery): bool {
+    mut p: String = md.path_guild_audit_logs(guild_id, q) catch {
+        return true;
+    };
+    p.deinit();
+    return false;
+}
+
+proc automod_build_fails(opts: CreateAutoModRuleOptions): bool {
+    mut b: String = md.build_create_automod_rule_body(opts) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+proc event_build_fails(opts: CreateScheduledEventOptions): bool {
+    mut b: String = md.build_create_scheduled_event_body(opts) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+proc sticker_build_fails(opts: CreateGuildStickerOptions): bool {
+    mut b: String = ex.build_create_guild_sticker_multipart(opts, "bnd") catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+#test "v2 phase10: audit log query path, limit guard, and page parser"
+proc test_audit_log_query_and_parser(): void {
+    mut q: AuditLogQuery = AuditLogQuery.empty();
+    q.user_id = "111";
+    q.action_type = AUDIT_MEMBER_BAN_ADD;
+    q.limit = 25;
+    mut path: String = md.path_guild_audit_logs("999", q) catch {
+        @assert(false);
+        return;
+    };
+    defer path.deinit();
+    @assert(s.eq(path.as_str(), "/guilds/999/audit-logs?user_id=111&action_type=22&limit=25"));
+
+    // Limit > 100 must fail
+    q.limit = 101;
+    @assert(audit_path_fails("999", q));
+
+    let json: str = "{\"audit_log_entries\":[{\"id\":\"5001\",\"target_id\":\"222\",\"user_id\":\"111\",\"action_type\":22,\"reason\":\"spamming\",\"changes\":[{\"key\":\"nick\"}]}]}";
+    mut page = md.parse_audit_log_page(json) catch {
+        @assert(false);
+        return;
+    };
+    defer page.deinit();
+    @assert(page.entries.len() == 1);
+    let e = page.entries.at(0);
+    @assert(s.eq(e.id.as_str(), "5001"));
+    @assert(s.eq(e.target_id.as_str(), "222"));
+    @assert(e.action_type == 22);
+    @assert(s.eq(e.reason.as_str(), "spamming"));
+    @assert(e.change_count == 1);
+}
+
+#test "v2 phase10: AutoMod rule builder, timeout/action guards, tri-state edit, and parser"
+proc test_automod_rules(): void {
+    let kw: [2]str = ["badword", "scam*"];
+    let actions: [2]AutoModAction = [
+        AutoModAction.block("Please keep chat clean."),
+        AutoModAction.timeout(300),
+    ];
+    mut opts: CreateAutoModRuleOptions = CreateAutoModRuleOptions.new("Anti-Spam", AUTOMOD_EVENT_MESSAGE_SEND, AUTOMOD_TRIGGER_KEYWORD, actions[0..2]);
+    opts.trigger_metadata.keyword_filter = kw[0..2];
+    opts.trigger_metadata.mention_total_limit = 5;
+
+    mut body: String = md.build_create_automod_rule_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"name\":\"Anti-Spam\""));
+    @assert(s.contains(body.as_str(), "\"keyword_filter\":[\"badword\",\"scam*\"]"));
+    @assert(s.contains(body.as_str(), "\"duration_seconds\":300"));
+    @assert(s.contains(body.as_str(), "\"custom_message\":\"Please keep chat clean.\""));
+
+    // Timeout > 2419200 (4 weeks) must fail
+    let bad_actions: [1]AutoModAction = [AutoModAction.timeout(2419201)];
+    let bad_opts: CreateAutoModRuleOptions = CreateAutoModRuleOptions.new("TooLong", AUTOMOD_EVENT_MESSAGE_SEND, AUTOMOD_TRIGGER_SPAM, bad_actions[0..1]);
+    @assert(automod_build_fails(bad_opts));
+
+    // Tri-state modify
+    mut mod_opts: ModifyAutoModRuleOptions = ModifyAutoModRuleOptions.empty();
+    mod_opts.enabled = PatchBool.of(false);
+    mut mod_body: String = md.build_modify_automod_rule_body(mod_opts) catch {
+        @assert(false);
+        return;
+    };
+    defer mod_body.deinit();
+    @assert(s.eq(mod_body.as_str(), "{\"enabled\":false}"));
+
+    // Parse rule
+    let rule_json: str = "{\"id\":\"701\",\"guild_id\":\"999\",\"name\":\"Anti-Spam\",\"creator_id\":\"111\",\"event_type\":1,\"trigger_type\":1,\"enabled\":true,\"actions\":[{\"type\":1},{\"type\":3}]}";
+    mut rule = md.parse_automod_rule(rule_json) catch {
+        @assert(false);
+        return;
+    };
+    defer rule.deinit();
+    @assert(s.eq(rule.id.as_str(), "701"));
+    @assert(s.eq(rule.name.as_str(), "Anti-Spam"));
+    @assert(rule.enabled);
+    @assert(rule.action_count == 2);
+}
+
+#test "v2 phase10: Scheduled Events validation (external vs voice), tri-state edit, and parser"
+proc test_scheduled_events(): void {
+    mut ext: CreateScheduledEventOptions = CreateScheduledEventOptions.external("Tinoc Meetup", "Ahmedabad", "2027-01-10T10:00:00Z", "2027-01-10T12:00:00Z");
+    ext.description = "Community hangout";
+    mut body: String = md.build_create_scheduled_event_body(ext) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"entity_type\":3"));
+    @assert(s.contains(body.as_str(), "\"entity_metadata\":{\"location\":\"Ahmedabad\"}"));
+    @assert(s.contains(body.as_str(), "\"scheduled_end_time\":\"2027-01-10T12:00:00Z\""));
+
+    // External event missing end_time must fail
+    let bad_ext: CreateScheduledEventOptions = CreateScheduledEventOptions.external("Broken", "Somewhere", "2027-01-10T10:00:00Z", "");
+    @assert(event_build_fails(bad_ext));
+
+    // Voice event missing channel_id must fail
+    let bad_voice: CreateScheduledEventOptions = CreateScheduledEventOptions.voice("Voice Chat", "", "2027-01-10T10:00:00Z");
+    @assert(event_build_fails(bad_voice));
+
+    // Tri-state modify
+    mut mod_ev: ModifyScheduledEventOptions = ModifyScheduledEventOptions.empty();
+    mod_ev.name = PatchStr.of("Updated Meetup");
+    mod_ev.location = PatchStr.of("Gandhinagar");
+    mut mod_body: String = md.build_modify_scheduled_event_body(mod_ev) catch {
+        @assert(false);
+        return;
+    };
+    defer mod_body.deinit();
+    @assert(s.contains(mod_body.as_str(), "\"name\":\"Updated Meetup\""));
+    @assert(s.contains(mod_body.as_str(), "\"entity_metadata\":{\"location\":\"Gandhinagar\"}"));
+
+    // Users query path
+    mut upath: String = md.path_scheduled_event_users("999", "808", 50, true, "", "123") catch {
+        @assert(false);
+        return;
+    };
+    defer upath.deinit();
+    @assert(s.eq(upath.as_str(), "/guilds/999/scheduled-events/808/users?limit=50&with_member=true&after=123"));
+
+    // Parse scheduled event
+    let ev_json: str = "{\"id\":\"808\",\"guild_id\":\"999\",\"name\":\"Tinoc Meetup\",\"description\":\"Community hangout\",\"scheduled_start_time\":\"2027-01-10T10:00:00Z\",\"scheduled_end_time\":\"2027-01-10T12:00:00Z\",\"entity_type\":3,\"status\":1,\"entity_metadata\":{\"location\":\"Ahmedabad\"},\"user_count\":42}";
+    mut ev = md.parse_scheduled_event(ev_json) catch {
+        @assert(false);
+        return;
+    };
+    defer ev.deinit();
+    @assert(s.eq(ev.id.as_str(), "808"));
+    @assert(s.eq(ev.location.as_str(), "Ahmedabad"));
+    @assert(ev.user_count == 42);
+}
+
+#test "v2 phase10: Guild/App Emojis and Guild Stickers multipart (512 KiB guard) & parsers"
+proc test_emojis_and_stickers(): void {
+    @assert(ex.is_valid_emoji_name("tinoc_logo"));
+    @assert(!ex.is_valid_emoji_name("a"));
+    @assert(!ex.is_valid_emoji_name("bad-name!"));
+
+    // App emoji path & builder
+    mut apath: String = ex.path_app_emoji("12345", "67890");
+    defer apath.deinit();
+    @assert(s.eq(apath.as_str(), "/applications/12345/emojis/67890"));
+
+    let app_opts: CreateAppEmojiOptions = CreateAppEmojiOptions.new("tinoc_ok", "data:image/png;base64,iVBORw0KGgo=");
+    mut abody: String = ex.build_create_app_emoji_body(app_opts) catch {
+        @assert(false);
+        return;
+    };
+    defer abody.deinit();
+    @assert(s.contains(abody.as_str(), "\"name\":\"tinoc_ok\""));
+    @assert(s.contains(abody.as_str(), "\"image\":\"data:image/png;base64,iVBORw0KGgo=\""));
+
+    // Parse emoji
+    mut emo = ex.parse_emoji("{\"id\":\"67890\",\"name\":\"tinoc_ok\",\"animated\":true,\"available\":true,\"roles\":[\"1\",\"2\"]}") catch {
+        @assert(false);
+        return;
+    };
+    defer emo.deinit();
+    @assert(s.eq(emo.name.as_str(), "tinoc_ok"));
+    @assert(emo.animated);
+    @assert(emo.role_count == 2);
+
+    // Sticker multipart builder
+    let png_bytes: [4]u8 = [137, 80, 78, 71];
+    let st_opts: CreateGuildStickerOptions = CreateGuildStickerOptions {
+        .name = "tinoc_wave",
+        .description = "Friendly wave",
+        .tags = "wave",
+        .filename = "wave.png",
+        .content_type = "",
+        .file_bytes = png_bytes[0..4],
+    };
+    mut mp: String = ex.build_create_guild_sticker_multipart(st_opts, "bnd123") catch {
+        @assert(false);
+        return;
+    };
+    defer mp.deinit();
+    @assert(s.contains(mp.as_str(), "name=\"name\"\r\n\r\ntinoc_wave\r\n"));
+    @assert(s.contains(mp.as_str(), "name=\"tags\"\r\n\r\nwave\r\n"));
+    @assert(s.contains(mp.as_str(), "name=\"file\"; filename=\"wave.png\"\r\nContent-Type: image/png\r\n\r\n"));
+
+    // Sticker with empty tags must fail
+    let bad_st: CreateGuildStickerOptions = CreateGuildStickerOptions {
+        .name = "tinoc_wave",
+        .description = "",
+        .tags = "",
+        .filename = "wave.png",
+        .content_type = "",
+        .file_bytes = png_bytes[0..4],
+    };
+    @assert(sticker_build_fails(bad_st));
+
+    // Sticker tri-state modify
+    mut mod_st: ModifyGuildStickerOptions = ModifyGuildStickerOptions.empty();
+    mod_st.tags = PatchStr.of("hello");
+    mut mod_st_body: String = ex.build_modify_guild_sticker_body(mod_st) catch {
+        @assert(false);
+        return;
+    };
+    defer mod_st_body.deinit();
+    @assert(s.eq(mod_st_body.as_str(), "{\"tags\":\"hello\"}"));
+
+    // Parse sticker & sticker packs path
+    mut packs_path: String = ex.path_sticker_packs();
+    defer packs_path.deinit();
+    @assert(s.eq(packs_path.as_str(), "/sticker-packs"));
+
+    mut st = ex.parse_sticker("{\"id\":\"9001\",\"guild_id\":\"999\",\"name\":\"tinoc_wave\",\"description\":\"Friendly wave\",\"tags\":\"wave\",\"type\":2,\"format_type\":1,\"available\":true}") catch {
+        @assert(false);
+        return;
+    };
+    defer st.deinit();
+    @assert(s.eq(st.id.as_str(), "9001"));
+    @assert(st.format_type == 1);
+    @assert(s.eq(st.tags.as_str(), "wave"));
+}
