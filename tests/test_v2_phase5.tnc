@@ -1,0 +1,178 @@
+//! Phase 5 (v0.2.0) built-in `#test` suite for tinocord:
+//! Full Messages (`src/messages.tnc`: allowed_mentions, Reply/Forward,
+//! tri-state Edit, paginated `/messages/pins`, safe `bulk-delete`, crosspost, typing).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.snowflake : DISCORD_EPOCH_MS;
+import ..src.flags : MessageFlags, MSG_FLAG_SUPPRESS_EMBEDS, MSG_FLAG_SUPPRESS_NOTIFICATIONS;
+import ..src.patch : PatchStr, PatchU64;
+import ..src.messages as msg;
+import ..src.messages : AllowedMentions, MessageReference, CreateMessageOptions, EditMessageOptions, PinsPage, BULK_DELETE_MAX_AGE_MS;
+
+proc create_fails(opts: CreateMessageOptions): bool {
+    mut b: String = msg.build_create_message_body(opts) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+proc bulk_fails(ids: []str, now_ms: u64): bool {
+    mut b: String = msg.build_bulk_delete_body(ids, now_ms) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+#test "v2 phase5: AllowedMentions, Reply/Forward, flags, and 2000-char guard"
+proc test_create_message_options(): void {
+    mut allowed_users: [2]str = ["101", "102"];
+    mut empty_roles: [1]str = [""];
+    mut opts: CreateMessageOptions = CreateMessageOptions.text("Hello <@101>!");
+    opts.flags = MessageFlags.from_raw(MSG_FLAG_SUPPRESS_EMBEDS | MSG_FLAG_SUPPRESS_NOTIFICATIONS);
+    opts.has_allowed_mentions = true;
+    opts.allowed_mentions = AllowedMentions {
+        .parse_roles = false,
+        .parse_users = true, // suppressed because explicit users list is non-empty
+        .parse_everyone = false,
+        .users = allowed_users[0..2],
+        .roles = empty_roles[0..0],
+        .replied_user = false,
+    };
+    opts.has_reference = true;
+    opts.reference = MessageReference.reply("999888", false);
+    opts.nonce = "n-42";
+    opts.enforce_nonce = true;
+
+    mut body: String = msg.build_create_message_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"content\":\"Hello <@101>!\""));
+    @assert(s.contains(body.as_str(), "\"parse\":[]"));
+    @assert(s.contains(body.as_str(), "\"users\":[\"101\",\"102\"]"));
+    @assert(s.contains(body.as_str(), "\"replied_user\":false"));
+    @assert(s.contains(body.as_str(), "\"type\":0"));
+    @assert(s.contains(body.as_str(), "\"message_id\":\"999888\""));
+    @assert(s.contains(body.as_str(), "\"enforce_nonce\":true"));
+
+    // Message Forward (type: 1)
+    mut fwd_opts: CreateMessageOptions = CreateMessageOptions.text("");
+    fwd_opts.has_reference = true;
+    fwd_opts.reference = MessageReference.forward("555", "666", "777");
+    mut fwd_body: String = msg.build_create_message_body(fwd_opts) catch {
+        @assert(false);
+        return;
+    };
+    defer fwd_body.deinit();
+    @assert(s.contains(fwd_body.as_str(), "\"type\":1"));
+    @assert(s.contains(fwd_body.as_str(), "\"channel_id\":\"555\""));
+    @assert(s.contains(fwd_body.as_str(), "\"guild_id\":\"777\""));
+
+    // >2000 char guard
+    mut too_long: String = String.with_capacity(2001);
+    defer too_long.deinit();
+    mut i: usize = 0;
+    while i < 2001 {
+        too_long.push_byte(97);
+        i = i + 1;
+    }
+    @assert(create_fails(CreateMessageOptions.text(too_long.as_str())));
+}
+
+#test "v2 phase5: tri-state EditMessageOptions (value, explicit null, absent)"
+proc test_edit_message_options(): void {
+    mut opts: EditMessageOptions = EditMessageOptions.empty();
+    opts.content = PatchStr.null_val();
+    opts.flags = PatchU64.of(MSG_FLAG_SUPPRESS_EMBEDS);
+
+    mut body: String = msg.build_edit_message_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"content\":null"));
+    @assert(s.contains(body.as_str(), "\"flags\":4"));
+}
+
+#test "v2 phase5: message query, crosspost, typing, and paginated /messages/pins paths"
+proc test_message_paths_and_pins_parser(): void {
+    mut q: String = msg.path_channel_messages_query("10", 250, "", "999", "");
+    defer q.deinit();
+    @assert(s.eq(q.as_str(), "/channels/10/messages?limit=100&before=999"));
+
+    mut cp: String = msg.path_crosspost_message("10", "20");
+    defer cp.deinit();
+    @assert(s.eq(cp.as_str(), "/channels/10/messages/20/crosspost"));
+
+    mut tp: String = msg.path_typing("10");
+    defer tp.deinit();
+    @assert(s.eq(tp.as_str(), "/channels/10/typing"));
+
+    mut pins: String = msg.path_channel_pins("10", "2026-12-27T00:00:00Z", 99);
+    defer pins.deinit();
+    @assert(s.eq(pins.as_str(), "/channels/10/messages/pins?before=2026-12-27T00%3A00%3A00Z&limit=50"));
+
+    mut pin_one: String = msg.path_channel_pin_message("10", "20");
+    defer pin_one.deinit();
+    @assert(s.eq(pin_one.as_str(), "/channels/10/messages/pins/20"));
+
+    let raw_pins: str = "{\"items\":[{\"pinned_at\":\"2026-12-27T10:00:00+00:00\",\"message\":{\"id\":\"500\",\"channel_id\":\"10\",\"content\":\"Pinned!\"}}],\"has_more\":true}";
+    mut page: PinsPage = msg.parse_pins_page(raw_pins) catch {
+        @assert(false);
+        return;
+    };
+    defer page.deinit();
+    @assert(page.has_more);
+    @assert(page.items.len() == 1);
+    @assert(s.eq(page.items.at(0).message_id.as_str(), "500"));
+    @assert(s.eq(page.items.at(0).content.as_str(), "Pinned!"));
+}
+
+#test "v2 phase5: safe bulk-delete deduplicates and enforces <14-day and 2..100 bounds"
+proc test_safe_bulk_delete(): void {
+    // Construct snowflakes with known timestamps:
+    // now_ms = DISCORD_EPOCH_MS + 20 days
+    let day_ms: u64 = 86400000;
+    let now_ms: u64 = DISCORD_EPOCH_MS + 20 * day_ms;
+
+    // 1 day old (offset 19 days) -> eligible
+    let sf_new1_u: u64 = (19 * day_ms) << 22;
+    let sf_new2_u: u64 = ((19 * day_ms) << 22) | 1;
+    // 15 days old (offset 5 days) -> NOT eligible (>= 14 days old)
+    let sf_old_u: u64 = (5 * day_ms) << 22;
+
+    mut s_new1: String = String.init();
+    defer s_new1.deinit();
+    s_new1.push_u64(sf_new1_u);
+
+    mut s_new2: String = String.init();
+    defer s_new2.deinit();
+    s_new2.push_u64(sf_new2_u);
+
+    mut s_old: String = String.init();
+    defer s_old.deinit();
+    s_old.push_u64(sf_old_u);
+
+    @assert(msg.is_bulk_delete_eligible(s_new1.as_str(), now_ms));
+    @assert(!msg.is_bulk_delete_eligible(s_old.as_str(), now_ms));
+    @assert(BULK_DELETE_MAX_AGE_MS == 14 * day_ms);
+
+    // Includes duplicate of new1 + expired old message -> body must keep only unique eligible [new1, new2]
+    mut ids: [4]str = [s_new1.as_str(), s_new1.as_str(), s_old.as_str(), s_new2.as_str()];
+    mut body: String = msg.build_bulk_delete_body(ids[0..4], now_ms) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), s_new1.as_str()));
+    @assert(s.contains(body.as_str(), s_new2.as_str()));
+    @assert(!s.contains(body.as_str(), s_old.as_str()));
+
+    // Fewer than 2 eligible unique IDs must fail
+    mut too_few: [2]str = [s_new1.as_str(), s_old.as_str()];
+    @assert(bulk_fails(too_few[0..2], now_ms));
+}

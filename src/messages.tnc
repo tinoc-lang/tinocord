@@ -1,0 +1,645 @@
+//! Full Discord API v10 Messages module (`tinocord.messages`).
+//!
+//! Covers `allowed_mentions`, Reply & Forward (`message_reference`), tri-state
+//! message editing, paginated `/messages/pins`, safe `bulk-delete` (2–100 unique
+//! IDs strictly `< 14` days old), crosspost, and typing indicators.
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.encoding.url as url_enc;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import std.string as s;
+import .error : DiscordErr;
+import .snowflake : Snowflake;
+import .flags : MessageFlags, MSG_REF_DEFAULT, MSG_REF_FORWARD;
+import .patch : PatchStr, PatchU64, write_patch_str, write_patch_u64;
+import .rest : RestClient, HttpResponse, RequestOptions, utf8_char_count, map_http_status_err;
+import .endpoints : SentMessage, parse_sent_message, path_channel_messages, path_channel_message;
+
+/// Maximum UTF-8 characters in a standard Discord message `content`.
+pub const MAX_MESSAGE_CONTENT_LEN: usize = 2000;
+/// Minimum messages required by `POST /channels/{id}/messages/bulk-delete`.
+pub const BULK_DELETE_MIN_MESSAGES: usize = 2;
+/// Maximum messages allowed by `POST /channels/{id}/messages/bulk-delete`.
+pub const BULK_DELETE_MAX_MESSAGES: usize = 100;
+/// 14 days in milliseconds (messages older than this cannot be bulk-deleted).
+pub const BULK_DELETE_MAX_AGE_MS: u64 = 1209600000;
+/// Maximum messages returned per `GET /channels/{id}/messages` page.
+pub const MAX_MESSAGES_FETCH_LIMIT: u32 = 100;
+/// Maximum pins returned per `GET /channels/{id}/messages/pins` page.
+pub const MAX_PINS_FETCH_LIMIT: u32 = 50;
+
+// === Allowed Mentions ===
+
+const EMPTY_STR_ARR: [1]str = [""];
+
+/// Fine-grained control over which mentions in a message trigger pings.
+pub struct AllowedMentions {
+    pub parse_roles: bool;
+    pub parse_users: bool;
+    pub parse_everyone: bool;
+    pub users: []str;
+    pub roles: []str;
+    pub replied_user: bool;
+}
+
+/// Blocks all pings (`{"parse":[],"replied_user":false}`).
+pub proc AllowedMentions.none(): AllowedMentions {
+    return AllowedMentions {
+        .parse_roles = false,
+        .parse_users = false,
+        .parse_everyone = false,
+        .users = EMPTY_STR_ARR[0..0],
+        .roles = EMPTY_STR_ARR[0..0],
+        .replied_user = false,
+    };
+}
+
+/// Allows only user mentions and reply ping (no roles, no `@everyone`/`@here`).
+pub proc AllowedMentions.users_only(): AllowedMentions {
+    return AllowedMentions {
+        .parse_roles = false,
+        .parse_users = true,
+        .parse_everyone = false,
+        .users = EMPTY_STR_ARR[0..0],
+        .roles = EMPTY_STR_ARR[0..0],
+        .replied_user = true,
+    };
+}
+
+/// Allows all mention types (`roles`, `users`, `everyone`, `replied_user`).
+pub proc AllowedMentions.all(): AllowedMentions {
+    return AllowedMentions {
+        .parse_roles = true,
+        .parse_users = true,
+        .parse_everyone = true,
+        .users = EMPTY_STR_ARR[0..0],
+        .roles = EMPTY_STR_ARR[0..0],
+        .replied_user = true,
+    };
+}
+
+/// Serializes `"allowed_mentions": {...}` into an open JSON object writer.
+pub proc (am: AllowedMentions) write_json(w: &mut jw.JsonWriter): void {
+    w.&.key("allowed_mentions");
+    w.&.begin_object();
+    w.&.key("parse");
+    w.&.begin_array();
+    if am.parse_roles and am.roles.len == 0 {
+        w.&.val_str("roles");
+    }
+    if am.parse_users and am.users.len == 0 {
+        w.&.val_str("users");
+    }
+    if am.parse_everyone {
+        w.&.val_str("everyone");
+    }
+    w.&.end_array();
+
+    if am.users.len > 0 {
+        w.&.key("users");
+        w.&.begin_array();
+        mut i: usize = 0;
+        while i < am.users.len {
+            w.&.val_str(am.users[i]);
+            i = i + 1;
+        }
+        w.&.end_array();
+    }
+    if am.roles.len > 0 {
+        w.&.key("roles");
+        w.&.begin_array();
+        mut j: usize = 0;
+        while j < am.roles.len {
+            w.&.val_str(am.roles[j]);
+            j = j + 1;
+        }
+        w.&.end_array();
+    }
+    w.&.field_bool("replied_user", am.replied_user);
+    w.&.end_object();
+}
+
+// === Message Reference (Reply / Forward) ===
+
+/// Discord `message_reference` payload supporting both Replies (`0`) and Forwards (`1`).
+pub struct MessageReference {
+    pub ref_type: u8;
+    pub message_id: str;
+    pub channel_id: str;
+    pub guild_id: str;
+    pub fail_if_not_exists: bool;
+}
+
+/// Creates a standard Reply (`type: 0`) reference to `message_id`.
+pub proc MessageReference.reply(message_id: str, fail_if_not_exists: bool): MessageReference {
+    return MessageReference {
+        .ref_type = MSG_REF_DEFAULT,
+        .message_id = message_id,
+        .channel_id = "",
+        .guild_id = "",
+        .fail_if_not_exists = fail_if_not_exists,
+    };
+}
+
+/// Creates a Message Forward (`type: 1`) reference from `channel_id` / `message_id`.
+pub proc MessageReference.forward(channel_id: str, message_id: str, guild_id: str): MessageReference {
+    return MessageReference {
+        .ref_type = MSG_REF_FORWARD,
+        .message_id = message_id,
+        .channel_id = channel_id,
+        .guild_id = guild_id,
+        .fail_if_not_exists = true,
+    };
+}
+
+/// Serializes `"message_reference": {...}` into an open JSON object writer.
+pub proc (mr: MessageReference) write_json(w: &mut jw.JsonWriter): void {
+    w.&.key("message_reference");
+    w.&.begin_object();
+    w.&.field_u64("type", @cast(u64, mr.ref_type));
+    if mr.message_id.len > 0 {
+        w.&.field_str("message_id", mr.message_id);
+    }
+    if mr.channel_id.len > 0 {
+        w.&.field_str("channel_id", mr.channel_id);
+    }
+    if mr.guild_id.len > 0 {
+        w.&.field_str("guild_id", mr.guild_id);
+    }
+    w.&.field_bool("fail_if_not_exists", mr.fail_if_not_exists);
+    w.&.end_object();
+}
+
+// === Create & Edit Message Builders ===
+
+/// Options for creating a message via `POST /channels/{id}/messages`.
+pub struct CreateMessageOptions {
+    pub content: str;
+    pub tts: bool;
+    pub flags: MessageFlags;
+    pub has_allowed_mentions: bool;
+    pub allowed_mentions: AllowedMentions;
+    pub has_reference: bool;
+    pub reference: MessageReference;
+    pub nonce: str;
+    pub enforce_nonce: bool;
+}
+
+pub proc CreateMessageOptions.text(content: str): CreateMessageOptions {
+    return CreateMessageOptions {
+        .content = content,
+        .tts = false,
+        .flags = MessageFlags.none(),
+        .has_allowed_mentions = false,
+        .allowed_mentions = AllowedMentions.none(),
+        .has_reference = false,
+        .reference = MessageReference.reply("", false),
+        .nonce = "",
+        .enforce_nonce = false,
+    };
+}
+
+/// Serializes `CreateMessageOptions` into a validated Discord JSON payload.
+pub proc build_create_message_body(opts: CreateMessageOptions): DiscordErr!String {
+    if utf8_char_count(opts.content) > MAX_MESSAGE_CONTENT_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    if opts.content.len > 0 {
+        w.field_str("content", opts.content);
+    }
+    if opts.tts {
+        w.field_bool("tts", true);
+    }
+    if opts.flags.bits != 0 {
+        w.field_u64("flags", opts.flags.bits);
+    }
+    if opts.has_allowed_mentions {
+        opts.allowed_mentions.write_json(&mut w);
+    }
+    if opts.has_reference {
+        opts.reference.write_json(&mut w);
+    }
+    if opts.nonce.len > 0 {
+        w.field_str("nonce", opts.nonce);
+        if opts.enforce_nonce {
+            w.field_bool("enforce_nonce", true);
+        }
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Tri-state options for editing a message via `PATCH /channels/{id}/messages/{mid}`.
+pub struct EditMessageOptions {
+    pub content: PatchStr;
+    pub flags: PatchU64;
+    pub has_allowed_mentions: bool;
+    pub allowed_mentions: AllowedMentions;
+}
+
+pub proc EditMessageOptions.empty(): EditMessageOptions {
+    return EditMessageOptions {
+        .content = PatchStr.unset(),
+        .flags = PatchU64.unset(),
+        .has_allowed_mentions = false,
+        .allowed_mentions = AllowedMentions.none(),
+    };
+}
+
+/// Serializes `EditMessageOptions` into a validated Discord JSON PATCH payload.
+pub proc build_edit_message_body(opts: EditMessageOptions): DiscordErr!String {
+    if opts.content.is_value() and utf8_char_count(opts.content.value) > MAX_MESSAGE_CONTENT_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    write_patch_str(&mut w, "content", opts.content);
+    write_patch_u64(&mut w, "flags", opts.flags);
+    if opts.has_allowed_mentions {
+        opts.allowed_mentions.write_json(&mut w);
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Path Builders ===
+
+/// Builds `/channels/{id}/messages` with optional `limit` (clamped 1..100), `around`, `before`, or `after`.
+pub proc path_channel_messages_query(channel_id: str, limit: u32, around: str, before: str, after: str): String {
+    mut p: String = path_channel_messages(channel_id);
+    mut has_q: bool = false;
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > MAX_MESSAGES_FETCH_LIMIT {
+            lim = MAX_MESSAGES_FETCH_LIMIT;
+        }
+        p.push_str("?limit=");
+        p.push_u64(@cast(u64, lim));
+        has_q = true;
+    }
+    if around.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+            has_q = true;
+        }
+        p.push_str("around=");
+        p.push_str(around);
+    } else if before.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+            has_q = true;
+        }
+        p.push_str("before=");
+        p.push_str(before);
+    } else if after.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+            has_q = true;
+        }
+        p.push_str("after=");
+        p.push_str(after);
+    }
+    return p;
+}
+
+pub proc path_crosspost_message(channel_id: str, message_id: str): String {
+    mut p: String = path_channel_message(channel_id, message_id);
+    p.push_str("/crosspost");
+    return p;
+}
+
+pub proc path_bulk_delete(channel_id: str): String {
+    mut p: String = path_channel_messages(channel_id);
+    p.push_str("/bulk-delete");
+    return p;
+}
+
+pub proc path_typing(channel_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/typing");
+    return p;
+}
+
+/// Paginated Pins API (Discord v10): `GET /channels/{id}/messages/pins[?before=...&limit=N]`.
+pub proc path_channel_pins(channel_id: str, before_iso: str, limit: u32): String {
+    mut p: String = path_channel_messages(channel_id);
+    p.push_str("/pins");
+    mut has_q: bool = false;
+    if before_iso.len > 0 {
+        mut enc: String = url_enc.encode_component(before_iso);
+        defer enc.deinit();
+        p.push_str("?before=");
+        p.push_str(enc.as_str());
+        has_q = true;
+    }
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > MAX_PINS_FETCH_LIMIT {
+            lim = MAX_PINS_FETCH_LIMIT;
+        }
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+        }
+        p.push_str("limit=");
+        p.push_u64(@cast(u64, lim));
+    }
+    return p;
+}
+
+/// Pin/Unpin endpoint (Discord v10): `PUT/DELETE /channels/{id}/messages/pins/{message_id}`.
+pub proc path_channel_pin_message(channel_id: str, message_id: str): String {
+    mut p: String = path_channel_messages(channel_id);
+    p.push_str("/pins/");
+    p.push_str(message_id);
+    return p;
+}
+
+// === Safe Bulk-Delete ===
+
+/// Returns `true` if `message_id` is a valid Discord Snowflake strictly younger
+/// than 14 days relative to `now_ms` (eligible for `bulk-delete`).
+pub proc is_bulk_delete_eligible(message_id: str, now_ms: u64): bool {
+    let sf: Snowflake = Snowflake.parse(message_id) catch {
+        return false;
+    };
+    if now_ms == 0 {
+        return true;
+    }
+    let created_ms: u64 = sf.timestamp_ms();
+    if created_ms > now_ms {
+        return true;
+    }
+    return (now_ms - created_ms) < BULK_DELETE_MAX_AGE_MS;
+}
+
+/// Deduplicates `message_ids`, filters out invalid or `>= 14`-day-old snowflakes
+/// (when `now_ms > 0`), enforces Discord's 2..100 count bounds, and builds
+/// `{"messages":[...]}`.
+pub proc build_bulk_delete_body(message_ids: []str, now_ms: u64): DiscordErr!String {
+    mut unique: Vec(str) = Vec(str).init();
+    defer unique.deinit();
+
+    mut i: usize = 0;
+    while i < message_ids.len {
+        let mid: str = message_ids[i];
+        if is_bulk_delete_eligible(mid, now_ms) {
+            mut dup: bool = false;
+            mut j: usize = 0;
+            while j < unique.len() {
+                if s.eq(unique.at(j), mid) {
+                    dup = true;
+                    break;
+                }
+                j = j + 1;
+            }
+            if !dup {
+                unique.push(mid);
+            }
+        }
+        i = i + 1;
+    }
+
+    if unique.len() < BULK_DELETE_MIN_MESSAGES {
+        return DiscordErr.InvalidArgument;
+    }
+    if unique.len() > BULK_DELETE_MAX_MESSAGES {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.key("messages");
+    w.begin_array();
+    mut k: usize = 0;
+    while k < unique.len() {
+        w.val_str(unique.at(k));
+        k = k + 1;
+    }
+    w.end_array();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Paginated Pins Parser ===
+
+/// Single pinned message item from `GET /channels/{id}/messages/pins`.
+pub struct PinnedMessageItem {
+    pub pinned_at: String;
+    pub message_id: String;
+    pub channel_id: String;
+    pub content: String;
+}
+
+pub proc (item: &mut PinnedMessageItem) deinit(): void {
+    item.&.pinned_at.deinit();
+    item.&.message_id.deinit();
+    item.&.channel_id.deinit();
+    item.&.content.deinit();
+}
+
+/// Paginated response from `GET /channels/{id}/messages/pins`.
+pub struct PinsPage {
+    pub items: Vec(PinnedMessageItem);
+    pub has_more: bool;
+}
+
+pub proc (page: &mut PinsPage) deinit(): void {
+    mut i: usize = 0;
+    while i < page.&.items.len() {
+        let sl = page.&.items.as_mut_slice();
+        sl[i].deinit();
+        i = i + 1;
+    }
+    page.&.items.deinit();
+}
+
+proc j_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+/// Parses a paginated `GET /channels/{id}/messages/pins` JSON response.
+pub proc parse_pins_page(json_body: str): DiscordErr!PinsPage {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    mut has_more: bool = false;
+    let hm_opt = root.get_bool("has_more");
+    if hm_opt.is_some() {
+        has_more = hm_opt.unwrap();
+    }
+
+    mut items: Vec(PinnedMessageItem) = Vec(PinnedMessageItem).init();
+    let arr_opt = root.get("items");
+    if arr_opt.is_some() {
+        let arr: jv.JsonValue = arr_opt.unwrap();
+        if arr.is_array() {
+            let n: usize = arr.len();
+            mut i: usize = 0;
+            while i < n {
+                let el_opt = arr.at(i);
+                if el_opt.is_some() {
+                    let el: jv.JsonValue = el_opt.unwrap();
+                    if el.is_object() {
+                        let pinned_at: str = j_str(el, "pinned_at");
+                        mut mid: str = "";
+                        mut cid: str = "";
+                        mut content: str = "";
+                        let msg_opt = el.get("message");
+                        if msg_opt.is_some() {
+                            let msg: jv.JsonValue = msg_opt.unwrap();
+                            if msg.is_object() {
+                                mid = j_str(msg, "id");
+                                cid = j_str(msg, "channel_id");
+                                content = j_str(msg, "content");
+                            }
+                        }
+                        items.push(PinnedMessageItem {
+                                .pinned_at = String.from_str(pinned_at),
+                                .message_id = String.from_str(mid),
+                                .channel_id = String.from_str(cid),
+                                .content = String.from_str(content),
+                        });
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    return PinsPage {
+        .items = items,
+        .has_more = has_more,
+    };
+}
+
+// === High-Level REST Calls ===
+
+pub proc create_message(client: RestClient, channel_id: str, opts: CreateMessageOptions): DiscordErr!SentMessage {
+    mut path: String = path_channel_messages(channel_id);
+    defer path.deinit();
+    mut body: String = try build_create_message_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sent_message(resp.body.as_str());
+}
+
+pub proc edit_message_opts(client: RestClient, channel_id: str, message_id: str, opts: EditMessageOptions): DiscordErr!SentMessage {
+    mut path: String = path_channel_message(channel_id, message_id);
+    defer path.deinit();
+    mut body: String = try build_edit_message_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.patch(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sent_message(resp.body.as_str());
+}
+
+pub proc get_channel_messages_raw(client: RestClient, channel_id: str, limit: u32, around: str, before: str, after: str): DiscordErr!HttpResponse {
+    mut path: String = path_channel_messages_query(channel_id, limit, around, before, after);
+    defer path.deinit();
+    return client.get(path.as_str());
+}
+
+pub proc crosspost_message(client: RestClient, channel_id: str, message_id: str): DiscordErr!SentMessage {
+    mut path: String = path_crosspost_message(channel_id, message_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.post(path.as_str(), "");
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sent_message(resp.body.as_str());
+}
+
+pub proc trigger_typing(client: RestClient, channel_id: str): DiscordErr!void {
+    mut path: String = path_typing(channel_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.post(path.as_str(), "");
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc bulk_delete_messages(client: RestClient, channel_id: str, message_ids: []str, now_ms: u64, audit_reason: str): DiscordErr!void {
+    mut path: String = path_bulk_delete(channel_id);
+    defer path.deinit();
+    mut body: String = try build_bulk_delete_body(message_ids, now_ms);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc get_pinned_messages(client: RestClient, channel_id: str, before_iso: str, limit: u32): DiscordErr!PinsPage {
+    mut path: String = path_channel_pins(channel_id, before_iso, limit);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_pins_page(resp.body.as_str());
+}
+
+pub proc pin_message(client: RestClient, channel_id: str, message_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_channel_pin_message(channel_id, message_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PUT", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc unpin_message(client: RestClient, channel_id: str, message_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_channel_pin_message(channel_id, message_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
