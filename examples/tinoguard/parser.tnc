@@ -1,0 +1,398 @@
+//! TinoGuard Argument & Command Parser (`examples/tinoguard/parser.tnc`).
+//!
+//! Provides a shell-like tokenizer for Discord prefix commands:
+//! - Respects `"double quotes"` and `'single quotes'`
+//! - Extracts `--reason "..."` (for Discord `X-Audit-Log-Reason`) and arbitrary `--flag value` pairs
+//! - Strips Discord mention wrappers (`<@123>`, `<@!123>`, `<#123>`, `<@&123>`) into raw Snowflake IDs
+//! - Parses human durations (`30s`, `10m`, `2h`, `7d`) into seconds
+//! - Parses interactive button custom_ids (`tg:<ns>:<action>:<arg>`)
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ...src.snowflake : Snowflake;
+
+/// A single `--key value` flag extracted from a command invocation.
+pub struct FlagPair {
+    pub key: String;
+    pub value: String;
+}
+
+pub proc (f: &mut FlagPair) deinit(): void {
+    f.&.key.deinit();
+    f.&.value.deinit();
+}
+
+/// Parsed prefix command with lowercased command name, positional args, and `--flags`.
+pub struct ParsedCommand {
+    pub matched: bool;
+    pub name: String;
+    pub args: Vec(String);
+    pub flags: Vec(FlagPair);
+    pub raw_rest: String;
+}
+
+pub proc ParsedCommand.empty(): ParsedCommand {
+    return ParsedCommand {
+        .matched = false,
+        .name = String.from_str(""),
+        .args = Vec(String).init(),
+        .flags = Vec(FlagPair).init(),
+        .raw_rest = String.from_str(""),
+    };
+}
+
+pub proc (pc: &mut ParsedCommand) deinit(): void {
+    pc.&.name.deinit();
+    pc.&.raw_rest.deinit();
+    mut i: usize = 0;
+    while i < pc.&.args.len() {
+        mut a = pc.&.args.at(i);
+        a.deinit();
+        i = i + 1;
+    }
+    pc.&.args.deinit();
+
+    i = 0;
+    while i < pc.&.flags.len() {
+        mut f = pc.&.flags.at(i);
+        f.deinit();
+        i = i + 1;
+    }
+    pc.&.flags.deinit();
+}
+
+pub proc (pc: &ParsedCommand) arg_count(): usize {
+    return pc.&.args.len();
+}
+
+pub proc (pc: &ParsedCommand) arg(idx: usize): String {
+    if idx >= pc.&.args.len() {
+        return String.from_str("");
+    }
+    let a = pc.&.args.at(idx);
+    return String.from_str(a.as_str());
+}
+
+/// Joins positional arguments starting at `start_idx` with single spaces.
+pub proc (pc: &ParsedCommand) join_args_from(start_idx: usize): String {
+    mut out: String = String.from_str("");
+    mut i: usize = start_idx;
+    while i < pc.&.args.len() {
+        if i > start_idx {
+            out.push_byte(32);
+        }
+        let a = pc.&.args.at(i);
+        out.push_str(a.as_str());
+        i = i + 1;
+    }
+    return out;
+}
+
+pub proc (pc: &ParsedCommand) get_flag(key: str): String {
+    mut i: usize = 0;
+    while i < pc.&.flags.len() {
+        let f = pc.&.flags.at(i);
+        if s.eq_ignore_ascii_case(f.key.as_str(), key) {
+            return String.from_str(f.value.as_str());
+        }
+        i = i + 1;
+    }
+    return String.from_str("");
+}
+
+pub proc (pc: &ParsedCommand) has_flag(key: str): bool {
+    mut i: usize = 0;
+    while i < pc.&.flags.len() {
+        let f = pc.&.flags.at(i);
+        if s.eq_ignore_ascii_case(f.key.as_str(), key) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub proc (pc: &ParsedCommand) reason_or(fallback: str): String {
+    mut r: String = pc.&.get_flag("reason");
+    if r.len() > 0 {
+        return r;
+    }
+    r.deinit();
+    return String.from_str(fallback);
+}
+
+// === Tokenizer Helpers ===
+
+proc is_space_byte(b: u8): bool {
+    return b == 32 or b == 9 or b == 10 or b == 13;
+}
+
+proc ascii_lower(input: str): String {
+    mut out: String = String.with_capacity(input.len);
+    mut i: usize = 0;
+    while i < input.len {
+        let ch: u8 = input[i];
+        if ch >= 65 and ch <= 90 {
+            out.push_byte(ch + 32);
+        } else {
+            out.push_byte(ch);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Splits `input` into tokens, keeping `"..."` and `'...'` quoted strings intact.
+pub proc tokenize_args(input: str): Vec(String) {
+    mut tokens: Vec(String) = Vec(String).init();
+    mut i: usize = 0;
+    while i < input.len {
+        while i < input.len and is_space_byte(input[i]) {
+            i = i + 1;
+        }
+        if i >= input.len {
+            break;
+        }
+        mut tok: String = String.from_str("");
+        let first: u8 = input[i];
+        if first == 34 or first == 39 { // '"' or '\''
+            let quote: u8 = first;
+            i = i + 1;
+            while i < input.len and input[i] != quote {
+                if input[i] == 92 and i + 1 < input.len { // backslash escape
+                    i = i + 1;
+                }
+                tok.push_byte(input[i]);
+                i = i + 1;
+            }
+            if i < input.len and input[i] == quote {
+                i = i + 1;
+            }
+        } else {
+            while i < input.len and !is_space_byte(input[i]) {
+                tok.push_byte(input[i]);
+                i = i + 1;
+            }
+        }
+        tokens.push(tok);
+    }
+    return tokens;
+}
+
+/// Parses a Discord message against `prefix` (e.g. `"!"`).
+/// Extracts command name, positional args, and `--flag value` (or `--flag=value`) options.
+pub proc parse_command(content: str, prefix: str): ParsedCommand {
+    let trimmed: str = s.trim(content);
+    if prefix.len == 0 or trimmed.len <= prefix.len or !s.starts_with(trimmed, prefix) {
+        return ParsedCommand.empty();
+    }
+
+    let after_prefix: str = trimmed[prefix.len..trimmed.len];
+    if after_prefix.len == 0 or is_space_byte(after_prefix[0]) {
+        return ParsedCommand.empty();
+    }
+
+    mut tokens: Vec(String) = tokenize_args(after_prefix);
+    if tokens.len() == 0 {
+        tokens.deinit();
+        return ParsedCommand.empty();
+    }
+
+    mut pc: ParsedCommand = ParsedCommand.empty();
+    pc.matched = true;
+
+    let cmd_tok = tokens.at(0);
+    pc.name.deinit();
+    pc.name = ascii_lower(cmd_tok.as_str());
+
+    // Find raw_rest after command token
+    mut rest_idx: usize = cmd_tok.len();
+    while rest_idx < after_prefix.len and is_space_byte(after_prefix[rest_idx]) {
+        rest_idx = rest_idx + 1;
+    }
+    if rest_idx < after_prefix.len {
+        pc.raw_rest.deinit();
+        pc.raw_rest = String.from_str(after_prefix[rest_idx..after_prefix.len]);
+    }
+
+    mut i: usize = 1;
+    while i < tokens.len() {
+        let tk = tokens.at(i);
+        let ts: str = tk.as_str();
+        if s.starts_with(ts, "--") and ts.len > 2 {
+            let body: str = ts[2..ts.len];
+            let eq_opt = s.index_of_byte(body, 61); // '='
+            if eq_opt.is_some() {
+                let pos: usize = eq_opt.unwrap();
+                pc.flags.push(FlagPair {
+                        .key = ascii_lower(body[0..pos]),
+                        .value = String.from_str(body[pos + 1..body.len]),
+                });
+            } else {
+                // Consume next token as value if it doesn't start with "--"
+                mut val: String = String.from_str("true");
+                if i + 1 < tokens.len() {
+                    let nxt = tokens.at(i + 1);
+                    if !s.starts_with(nxt.as_str(), "--") {
+                        val.deinit();
+                        val = String.from_str(nxt.as_str());
+                        i = i + 1;
+                    }
+                }
+                pc.flags.push(FlagPair {
+                        .key = ascii_lower(body),
+                        .value = val,
+                });
+            }
+        } else {
+            pc.args.push(String.from_str(ts));
+        }
+        i = i + 1;
+    }
+
+    // Free temporary tokens
+    i = 0;
+    while i < tokens.len() {
+        mut t = tokens.at(i);
+        t.deinit();
+        i = i + 1;
+    }
+    tokens.deinit();
+
+    return pc;
+}
+
+// === Mention, Snowflake & Duration Parsers ===
+
+/// Extracts a raw numeric Snowflake ID from a plain ID or Discord mention:
+/// `<@123>`, `<@!123>`, `<#123>`, `<@&123>`, or `123`.
+/// Returns empty string if not a valid Snowflake.
+pub proc extract_snowflake_id(raw: str): String {
+    let trimmed: str = s.trim(raw);
+    if trimmed.len == 0 {
+        return String.from_str("");
+    }
+    mut inner: str = trimmed;
+    if s.starts_with(inner, "<@!") and s.ends_with(inner, ">") and inner.len > 4 {
+        inner = inner[3..inner.len - 1];
+    } else if s.starts_with(inner, "<@&") and s.ends_with(inner, ">") and inner.len > 4 {
+        inner = inner[3..inner.len - 1];
+    } else if s.starts_with(inner, "<@") and s.ends_with(inner, ">") and inner.len > 3 {
+        inner = inner[2..inner.len - 1];
+    } else if s.starts_with(inner, "<#") and s.ends_with(inner, ">") and inner.len > 3 {
+        inner = inner[2..inner.len - 1];
+    }
+
+    let _sf = Snowflake.parse(inner) catch {
+        return String.from_str("");
+    };
+    return String.from_str(inner);
+}
+
+/// Parses an unsigned integer string into `i64`, returning `-1` on invalid input.
+pub proc parse_u64_str(raw: str): i64 {
+    let trimmed: str = s.trim(raw);
+    if trimmed.len == 0 {
+        return -1;
+    }
+    mut acc: i64 = 0;
+    mut i: usize = 0;
+    while i < trimmed.len {
+        let ch: u8 = trimmed[i];
+        if ch < 48 or ch > 57 {
+            return -1;
+        }
+        acc = acc * 10 + @cast(i64, ch - 48);
+        i = i + 1;
+    }
+    return acc;
+}
+
+/// Parses human-friendly durations like `"30s"`, `"15m"`, `"2h"`, `"7d"`, or plain seconds `"60"`.
+/// Returns `-1` if invalid or zero.
+pub proc parse_duration_seconds(raw: str): i64 {
+    let trimmed: str = s.trim(raw);
+    if trimmed.len == 0 {
+        return -1;
+    }
+    let last: u8 = trimmed[trimmed.len - 1];
+    mut mult: i64 = 1;
+    mut num_part: str = trimmed;
+    if last == 115 or last == 83 { // 's'/'S'
+        mult = 1;
+        num_part = trimmed[0..trimmed.len - 1];
+    } else if last == 109 or last == 77 { // 'm'/'M'
+        mult = 60;
+        num_part = trimmed[0..trimmed.len - 1];
+    } else if last == 104 or last == 72 { // 'h'/'H'
+        mult = 3600;
+        num_part = trimmed[0..trimmed.len - 1];
+    } else if last == 100 or last == 68 { // 'd'/'D'
+        mult = 86400;
+        num_part = trimmed[0..trimmed.len - 1];
+    } else if last == 119 or last == 87 { // 'w'/'W'
+        mult = 604800;
+        num_part = trimmed[0..trimmed.len - 1];
+    }
+
+    let n: i64 = parse_u64_str(num_part);
+    if n <= 0 {
+        return -1;
+    }
+    return n * mult;
+}
+
+/// Parsed TinoGuard button `custom_id` of the form `tg:<ns>:<action>:<arg>`.
+pub struct ParsedButtonId {
+    pub valid: bool;
+    pub ns: String;
+    pub action: String;
+    pub arg: String;
+}
+
+pub proc (b: &mut ParsedButtonId) deinit(): void {
+    b.&.ns.deinit();
+    b.&.action.deinit();
+    b.&.arg.deinit();
+}
+
+pub proc parse_button_id(custom_id: str): ParsedButtonId {
+    if !s.starts_with(custom_id, "tg:") {
+        return ParsedButtonId {
+            .valid = false,
+            .ns = String.from_str(""),
+            .action = String.from_str(""),
+            .arg = String.from_str(""),
+        };
+    }
+    let rest1: str = custom_id[3..custom_id.len];
+    let c1 = s.index_of_byte(rest1, 58); // ':'
+    if c1.is_none() {
+        return ParsedButtonId {
+            .valid = false,
+            .ns = String.from_str(""),
+            .action = String.from_str(""),
+            .arg = String.from_str(""),
+        };
+    }
+    let p1: usize = c1.unwrap();
+    let ns_s: str = rest1[0..p1];
+    let rest2: str = rest1[p1 + 1..rest1.len];
+    let c2 = s.index_of_byte(rest2, 58);
+    if c2.is_none() {
+        return ParsedButtonId {
+            .valid = true,
+            .ns = String.from_str(ns_s),
+            .action = String.from_str(rest2),
+            .arg = String.from_str(""),
+        };
+    }
+    let p2: usize = c2.unwrap();
+    return ParsedButtonId {
+        .valid = true,
+        .ns = String.from_str(ns_s),
+        .action = String.from_str(rest2[0..p2]),
+        .arg = String.from_str(rest2[p2 + 1..rest2.len]),
+    };
+}

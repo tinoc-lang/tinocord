@@ -1,0 +1,582 @@
+//! TinoGuard — Flagship Multi-Module Discord Bot (`tinocord` v0.2.0, Milestone 1).
+//!
+//! Reads DISCORD_TOKEN (plus optional DISCORD_APP_ID, DISCORD_GUILD_ID, TINOGUARD_PREFIX)
+//! from environment, `.env`, or `token.txt`.
+//! Make sure "Message Content Intent" is enabled in the Discord Developer Portal.
+//!
+//! Run:
+//!   tinoc run examples/tinoguard/main.tnc
+//!
+//! Milestone 1 Commands (Prefix & Slash):
+//!   !ping | /ping                          — Health check embed
+//!   !help [1-4] | /help                    — Interactive paginated help menu
+//!   !stats | /stats                        — Live bot telemetry counters
+//!   !prefix <new>                          — Update per-guild prefix
+//!   !warn <@user> [reason]                 — Log moderation warning
+//!   !warnings <@user>                      — View user's active warnings
+//!   !clearwarns <@user>                    — Clear user's active warnings
+//!   !confirm-demo [target] [--reason "..."] | /confirm-demo — Interactive Confirm/Cancel flow
+
+import std.io;
+import std.mem;
+import std.time;
+import std.collections.string : String;
+import std.string as s;
+import ...src.config : DiscordConfig;
+import ...src.intents : Intents;
+import ...src.env as env_mod;
+import ...src.env : BotEnv;
+import ...src.rest : RestClient;
+import ...src.events : MessageEvent;
+import ...src.bot : BotClient;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.components : ActionRow;
+import ...src.commands as cmds;
+import ...src.commands : SlashCommand, OPT_STRING;
+import ...src.interactions as ix;
+import ...src.interactions : InteractionEvent;
+import .state as st_mod;
+import .state : BotState, BOT_NAME, BOT_VERSION, DEFAULT_PREFIX;
+import .parser as pr;
+import .parser : ParsedCommand, ParsedButtonId;
+import .ui;
+
+// Global runtime state pointer initialized in `main()` before starting the gateway loop.
+mut G_STATE_PTR: *mut BotState = nullptr;
+
+proc g_state(): *mut BotState {
+    return G_STATE_PTR;
+}
+
+proc now_ms(): i64 {
+    return time.unix_ms();
+}
+
+// === Prefix Command Handlers ===
+
+proc handle_prefix_ping(rest: RestClient, msg: &MessageEvent): void {
+    mut e: Embed = ui.embed_success("Pong!", "TinoGuard is online and connected to Discord API v10.");
+    defer e.deinit();
+    e.add_field("Channel", msg.&.channel_id.as_str(), true);
+    e.add_field("Author", msg.&.author_username.as_str(), true);
+
+    mut sent = emb.send_embed(rest, msg.&.channel_id.as_str(), "", &e) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        io.println("[tinoguard] failed to send !ping embed");
+        return;
+    };
+    sent.deinit();
+}
+
+proc handle_prefix_help(rest: RestClient, msg: &MessageEvent, pc: &ParsedCommand, prefix: str): void {
+    mut page: u32 = 1;
+    if pc.&.arg_count() > 0 {
+        mut p_arg: String = pc.&.arg(0);
+        let parsed: i64 = pr.parse_u64_str(p_arg.as_str());
+        p_arg.deinit();
+        if parsed > 0 {
+            page = @cast(u32, parsed);
+        }
+    }
+    mut e: Embed = ui.build_help_embed(page, prefix);
+    defer e.deinit();
+    mut row: ActionRow = ui.build_help_row(page);
+    defer row.deinit();
+
+    ui.send_embed_with_row(rest, msg.&.channel_id.as_str(), "", &e, &row) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        io.println("[tinoguard] failed to send !help menu");
+    };
+}
+
+proc handle_prefix_stats(rest: RestClient, msg: &MessageEvent): void {
+    mut e: Embed = ui.build_stats_embed(&G_STATE_PTR.*);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, msg.&.channel_id.as_str(), "", &e) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        io.println("[tinoguard] failed to send !stats embed");
+        return;
+    };
+    sent.deinit();
+}
+
+proc handle_prefix_set_prefix(rest: RestClient, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if pc.&.arg_count() == 0 {
+        mut err_e: Embed = ui.embed_error("Missing Prefix", "Usage: `!prefix <new_prefix>` (1–5 characters).");
+        defer err_e.deinit();
+        mut sent = emb.send_embed(rest, ch_id, "", &err_e) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            return;
+        };
+        sent.deinit();
+        return;
+    }
+    mut new_pfx: String = pc.&.arg(0);
+    defer new_pfx.deinit();
+    if new_pfx.len() == 0 or new_pfx.len() > 5 {
+        mut err_e: Embed = ui.embed_error("Invalid Prefix", "Prefix must be between 1 and 5 characters.");
+        defer err_e.deinit();
+        mut sent = emb.send_embed(rest, ch_id, "", &err_e) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            return;
+        };
+        sent.deinit();
+        return;
+    }
+    G_STATE_PTR.*.set_guild_prefix(gid, new_pfx.as_str());
+    mut desc: String = String.from_str("Server prefix updated to `");
+    desc.push_str(new_pfx.as_str());
+    desc.push_str("`.");
+    defer desc.deinit();
+    mut ok_e: Embed = ui.embed_success("Prefix Updated", desc.as_str());
+    defer ok_e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &ok_e) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc handle_prefix_warn(rest: RestClient, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if pc.&.arg_count() == 0 {
+        mut err_e: Embed = ui.embed_error("Missing Target", "Usage: `!warn <@user|user_id> [reason]` or `--reason \"...\"`.");
+        defer err_e.deinit();
+        mut sent = emb.send_embed(rest, ch_id, "", &err_e) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            return;
+        };
+        sent.deinit();
+        return;
+    }
+    mut raw_target: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw_target.as_str());
+    raw_target.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        mut err_e: Embed = ui.embed_error("Invalid User", "Provide a valid user mention or Snowflake ID.");
+        defer err_e.deinit();
+        mut sent = emb.send_embed(rest, ch_id, "", &err_e) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            return;
+        };
+        sent.deinit();
+        return;
+    }
+
+    mut reason: String = pc.&.get_flag("reason");
+    if reason.len() == 0 {
+        reason.deinit();
+        reason = pc.&.join_args_from(1);
+    }
+    if reason.len() == 0 {
+        reason.deinit();
+        reason = String.from_str("No reason provided");
+    }
+    defer reason.deinit();
+
+    let wid: u64 = G_STATE_PTR.*.add_warning(gid, uid.as_str(), msg.&.author_id.as_str(), reason.as_str(), now_ms());
+    let total: usize = G_STATE_PTR.*.count_active_warnings(gid, uid.as_str());
+
+    mut desc: String = String.from_str("Logged warning **#");
+    desc.push_u64(wid);
+    desc.push_str("** for <@");
+    desc.push_str(uid.as_str());
+    desc.push_str(">.\nActive warnings: **");
+    desc.push_u64(@cast(u64, total));
+    desc.push_str("**");
+    defer desc.deinit();
+
+    mut e: Embed = ui.embed_mod("Warning Recorded", desc.as_str());
+    defer e.deinit();
+    e.add_field("Reason", reason.as_str(), false);
+
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc handle_prefix_warnings(rest: RestClient, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    mut uid: String = String.from_str(msg.&.author_id.as_str());
+    if pc.&.arg_count() > 0 {
+        mut raw_t: String = pc.&.arg(0);
+        mut parsed_id: String = pr.extract_snowflake_id(raw_t.as_str());
+        raw_t.deinit();
+        if parsed_id.len() > 0 {
+            uid.deinit();
+            uid = parsed_id;
+        } else {
+            parsed_id.deinit();
+        }
+    }
+    defer uid.deinit();
+
+    mut list_txt: String = G_STATE_PTR.*.format_user_warnings(gid, uid.as_str(), 10);
+    defer list_txt.deinit();
+    mut e: Embed = ui.embed_mod("Active Warnings", list_txt.as_str());
+    defer e.deinit();
+    e.add_field("User ID", uid.as_str(), true);
+
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc handle_prefix_clearwarns(rest: RestClient, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if pc.&.arg_count() == 0 {
+        mut err_e: Embed = ui.embed_error("Missing Target", "Usage: `!clearwarns <@user|user_id>`.");
+        defer err_e.deinit();
+        mut sent = emb.send_embed(rest, ch_id, "", &err_e) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            return;
+        };
+        sent.deinit();
+        return;
+    }
+    mut raw_t: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw_t.as_str());
+    raw_t.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        return;
+    }
+    let cleared: usize = G_STATE_PTR.*.clear_warnings_for_user(gid, uid.as_str());
+    mut desc: String = String.from_str("Cleared **");
+    desc.push_u64(@cast(u64, cleared));
+    desc.push_str("** warning(s) for <@");
+    desc.push_str(uid.as_str());
+    desc.push_str(">.");
+    defer desc.deinit();
+
+    mut e: Embed = ui.embed_success("Warnings Cleared", desc.as_str());
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc handle_prefix_confirm_demo(rest: RestClient, msg: &MessageEvent, pc: &ParsedCommand): void {
+    mut target: String = pc.&.arg(0);
+    if target.len() == 0 {
+        target.deinit();
+        target = String.from_str("sample-action");
+    }
+    defer target.deinit();
+
+    mut reason: String = pc.&.reason_or("Interactive button confirmation test");
+    defer reason.deinit();
+
+    let cid: u64 = G_STATE_PTR.*.create_confirm(
+        "demo",
+        msg.&.author_id.as_str(),
+        msg.&.guild_id.as_str(),
+        msg.&.channel_id.as_str(),
+        target.as_str(),
+        reason.as_str(),
+        now_ms()
+    );
+
+    mut details: String = String.from_str("Confirm executing demo action on `");
+    details.push_str(target.as_str());
+    details.push_str("`?\nOnly the command requester can click **Confirm** or **Cancel**.");
+    defer details.deinit();
+
+    mut e: Embed = ui.build_confirm_embed(cid, "Confirm Action", details.as_str(), reason.as_str());
+    defer e.deinit();
+    mut row: ActionRow = ui.build_confirm_row(cid);
+    defer row.deinit();
+
+    ui.send_embed_with_row(rest, msg.&.channel_id.as_str(), "", &e, &row) catch {
+        G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        io.println("[tinoguard] failed to send confirm-demo card");
+    };
+}
+
+// === Gateway Event Callbacks ===
+
+proc on_message(rest: RestClient, msg: &MessageEvent): void {
+    if msg.&.author_is_bot {
+        return;
+    }
+    G_STATE_PTR.*.messages_seen = G_STATE_PTR.*.messages_seen + 1;
+
+    mut pfx: String = G_STATE_PTR.*.prefix_for_guild(msg.&.guild_id.as_str());
+    defer pfx.deinit();
+
+    mut pc: ParsedCommand = pr.parse_command(msg.&.content.as_str(), pfx.as_str());
+    defer pc.deinit();
+    if !pc.matched {
+        return;
+    }
+
+    let cmd: str = pc.name.as_str();
+    G_STATE_PTR.*.prefix_commands_run = G_STATE_PTR.*.prefix_commands_run + 1;
+
+    if s.eq(cmd, "ping") {
+        handle_prefix_ping(rest, msg);
+    } else if s.eq(cmd, "help") {
+        handle_prefix_help(rest, msg, &pc, pfx.as_str());
+    } else if s.eq(cmd, "stats") {
+        handle_prefix_stats(rest, msg);
+    } else if s.eq(cmd, "prefix") {
+        handle_prefix_set_prefix(rest, msg, &pc);
+    } else if s.eq(cmd, "warn") {
+        handle_prefix_warn(rest, msg, &pc);
+    } else if s.eq(cmd, "warnings") {
+        handle_prefix_warnings(rest, msg, &pc);
+    } else if s.eq(cmd, "clearwarns") {
+        handle_prefix_clearwarns(rest, msg, &pc);
+    } else if s.eq(cmd, "confirm-demo") {
+        handle_prefix_confirm_demo(rest, msg, &pc);
+    }
+}
+
+proc handle_button_click(rest: RestClient, interaction: &InteractionEvent): void {
+    G_STATE_PTR.*.button_clicks_run = G_STATE_PTR.*.button_clicks_run + 1;
+    mut bid: ParsedButtonId = pr.parse_button_id(interaction.&.custom_id.as_str());
+    defer bid.deinit();
+    if !bid.valid {
+        return;
+    }
+
+    // Help pagination buttons
+    if s.eq(bid.ns.as_str(), "help") {
+        if s.eq(bid.action.as_str(), "close") {
+            mut closed: Embed = ui.embed_info("Help Closed", "Run `/help` or `!help` anytime to reopen.");
+            defer closed.deinit();
+            ui.update_interaction_embed_clear_components(rest, interaction, &closed) catch {
+                G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            };
+            return;
+        }
+        if s.eq(bid.action.as_str(), "page") {
+            let p_i64: i64 = pr.parse_u64_str(bid.arg.as_str());
+            mut page: u32 = 1;
+            if p_i64 > 0 {
+                page = @cast(u32, p_i64);
+            }
+            mut pfx: String = G_STATE_PTR.*.prefix_for_guild(interaction.&.guild_id.as_str());
+            defer pfx.deinit();
+            mut e: Embed = ui.build_help_embed(page, pfx.as_str());
+            defer e.deinit();
+            mut row: ActionRow = ui.build_help_row(page);
+            defer row.deinit();
+            ui.update_interaction_embed_with_row(rest, interaction, "", &e, &row) catch {
+                G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            };
+            return;
+        }
+    }
+
+    // Confirm / Cancel flow
+    if s.eq(bid.ns.as_str(), "confirm") {
+        let cid_i64: i64 = pr.parse_u64_str(bid.arg.as_str());
+        if cid_i64 <= 0 {
+            return;
+        }
+        let cid: u64 = @cast(u64, cid_i64);
+        let idx: i64 = G_STATE_PTR.*.find_confirm_index(cid, interaction.&.user_id.as_str());
+        if idx == -2 {
+            ix.reply_interaction(rest, interaction, "Only the original requester can confirm or cancel this action.", true) catch {};
+            return;
+        }
+        if idx < 0 {
+            ix.reply_interaction(rest, interaction, "This confirmation has already been completed or expired.", true) catch {};
+            return;
+        }
+
+        let u_idx: usize = @cast(usize, idx);
+        let rec = G_STATE_PTR.*.confirms.at(u_idx);
+        mut target_copy: String = String.from_str(rec.target_spec.as_str());
+        defer target_copy.deinit();
+        G_STATE_PTR.*.consume_confirm(u_idx);
+
+        if s.eq(bid.action.as_str(), "yes") {
+            mut desc: String = String.from_str("Confirmed action on `");
+            desc.push_str(target_copy.as_str());
+            desc.push_str("` by <@");
+            desc.push_str(interaction.&.user_id.as_str());
+            desc.push_str(">.");
+            defer desc.deinit();
+            mut ok_e: Embed = ui.embed_success("Action Confirmed", desc.as_str());
+            defer ok_e.deinit();
+            ui.update_interaction_embed_clear_components(rest, interaction, &ok_e) catch {
+                G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            };
+        } else {
+            mut cancel_e: Embed = ui.embed_info("Action Cancelled", "No changes were made.");
+            defer cancel_e.deinit();
+            ui.update_interaction_embed_clear_components(rest, interaction, &cancel_e) catch {
+                G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            };
+        }
+    }
+}
+
+proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
+    if interaction.&.is_component() {
+        handle_button_click(rest, interaction);
+        return;
+    }
+
+    if !interaction.&.is_command() {
+        return;
+    }
+
+    G_STATE_PTR.*.slash_commands_run = G_STATE_PTR.*.slash_commands_run + 1;
+    let name: str = interaction.&.command_name.as_str();
+
+    if s.eq(name, "ping") {
+        mut e: Embed = ui.embed_success("Pong!", "TinoGuard slash command responder is online.");
+        defer e.deinit();
+        e.add_field("User", interaction.&.username.as_str(), true);
+        ix.reply_interaction_embed(rest, interaction, "", &e, false) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        };
+        return;
+    }
+
+    if s.eq(name, "help") {
+        mut pfx: String = G_STATE_PTR.*.prefix_for_guild(interaction.&.guild_id.as_str());
+        defer pfx.deinit();
+        mut e: Embed = ui.build_help_embed(1, pfx.as_str());
+        defer e.deinit();
+        mut row: ActionRow = ui.build_help_row(1);
+        defer row.deinit();
+        ui.reply_interaction_embed_with_row(rest, interaction, "", &e, &row, false) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        };
+        return;
+    }
+
+    if s.eq(name, "stats") {
+        mut e: Embed = ui.build_stats_embed(&G_STATE_PTR.*);
+        defer e.deinit();
+        ix.reply_interaction_embed(rest, interaction, "", &e, false) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        };
+        return;
+    }
+
+    if s.eq(name, "confirm-demo") {
+        mut target: str = interaction.&.get_option("target");
+        if target.len == 0 {
+            target = "slash-demo";
+        }
+        let cid: u64 = G_STATE_PTR.*.create_confirm(
+            "demo",
+            interaction.&.user_id.as_str(),
+            interaction.&.guild_id.as_str(),
+            interaction.&.channel_id.as_str(),
+            target,
+            "Slash confirm-demo",
+            now_ms()
+        );
+        mut details: String = String.from_str("Confirm executing demo action on `");
+        details.push_str(target);
+        details.push_str("`?");
+        defer details.deinit();
+        mut e: Embed = ui.build_confirm_embed(cid, "Confirm Action", details.as_str(), "Slash confirm-demo");
+        defer e.deinit();
+        mut row: ActionRow = ui.build_confirm_row(cid);
+        defer row.deinit();
+        ui.reply_interaction_embed_with_row(rest, interaction, "", &e, &row, false) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        };
+        return;
+    }
+
+    ix.reply_interaction(rest, interaction, "Unknown slash command.", true) catch {};
+}
+
+// === Slash Command Registration ===
+
+proc register_m1_commands(rest: RestClient, app_id: str, guild_id: str): void {
+    mut ping_cmd: SlashCommand = SlashCommand.init("ping", "Check if TinoGuard is online");
+    defer ping_cmd.deinit();
+    mut r1 = cmds.register_guild_command(rest, app_id, guild_id, &ping_cmd) catch {
+        io.println("[tinoguard] warning: could not register /ping");
+        return;
+    };
+    r1.deinit();
+
+    mut help_cmd: SlashCommand = SlashCommand.init("help", "Open the interactive paginated TinoGuard help menu");
+    defer help_cmd.deinit();
+    mut r2 = cmds.register_guild_command(rest, app_id, guild_id, &help_cmd) catch {
+        io.println("[tinoguard] warning: could not register /help");
+        return;
+    };
+    r2.deinit();
+
+    mut stats_cmd: SlashCommand = SlashCommand.init("stats", "Show live TinoGuard runtime telemetry");
+    defer stats_cmd.deinit();
+    mut r3 = cmds.register_guild_command(rest, app_id, guild_id, &stats_cmd) catch {
+        io.println("[tinoguard] warning: could not register /stats");
+        return;
+    };
+    r3.deinit();
+
+    mut conf_cmd: SlashCommand = SlashCommand.init("confirm-demo", "Test the interactive Confirm/Cancel button flow");
+    defer conf_cmd.deinit();
+    conf_cmd.add_option(OPT_STRING, "target", "Label for the test action", false);
+    mut r4 = cmds.register_guild_command(rest, app_id, guild_id, &conf_cmd) catch {
+        io.println("[tinoguard] warning: could not register /confirm-demo");
+        return;
+    };
+    r4.deinit();
+
+    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo");
+}
+
+pub proc main(): i32 {
+    mut env: BotEnv = env_mod.load_bot_env();
+    defer env.deinit();
+    if !env.has_token() {
+        io.println("No token found. Set DISCORD_TOKEN in environment, .env, or token.txt.");
+        return 1;
+    }
+
+    mut pfx_env: String = env_mod.load_env_var("TINOGUARD_PREFIX");
+    if pfx_env.len() == 0 {
+        pfx_env.deinit();
+        pfx_env = String.from_str(DEFAULT_PREFIX);
+    }
+    defer pfx_env.deinit();
+
+    let raw_mem: *mut void = mem.alloc_raw(@size_of(BotState));
+    G_STATE_PTR = @cast(*mut BotState, raw_mem);
+    G_STATE_PTR.* = BotState.init(pfx_env.as_str(), now_ms());
+    defer {
+        G_STATE_PTR.*.deinit();
+        mem.free_raw(@cast(*mut void, G_STATE_PTR));
+        G_STATE_PTR = nullptr;
+    }
+
+    let cfg: DiscordConfig = DiscordConfig.new(env.token.as_str(), Intents.all_message_bot());
+    mut bot: BotClient = BotClient.new(cfg);
+    defer bot.deinit();
+
+    if env.app_id.len() > 0 and env.guild_id.len() > 0 {
+        register_m1_commands(bot.rest, env.app_id.as_str(), env.guild_id.as_str());
+    } else {
+        io.println("[tinoguard] tip: set DISCORD_APP_ID and DISCORD_GUILD_ID in .env to auto-register slash commands.");
+    }
+
+    io.printlnf("Starting {} {} (prefix='{}', Ctrl+C to stop)...", BOT_NAME, BOT_VERSION, G_STATE_PTR.*.default_prefix.as_str());
+    bot.run_with_interactions(on_message, on_interaction);
+    return 0;
+}

@@ -1,0 +1,354 @@
+//! TinoGuard UI & Interactive Components (`examples/tinoguard/ui.tnc`).
+//!
+//! Provides themed Embeds, combined Embed + ActionRow payload builders,
+//! paginated `/help` & `!help` menus, confirmation dialogs, and bot telemetry cards.
+
+import std.collections.string : String;
+import std.json.writer as jw;
+import ...src.error : DiscordErr;
+import ...src.rest : RestClient, HttpResponse, map_http_status_err;
+import ...src.endpoints as ep;
+import ...src.embed : Embed, COLOR_BLURPLE, COLOR_GREEN, COLOR_YELLOW, COLOR_RED, COLOR_FUCHSIA;
+import ...src.components : ActionRow, Button;
+import ...src.interactions as ix;
+import ...src.interactions : InteractionEvent, CALLBACK_CHANNEL_MESSAGE, CALLBACK_UPDATE_MESSAGE, FLAG_EPHEMERAL;
+import .state : BotState, BOT_NAME, BOT_VERSION;
+
+pub const HELP_PAGE_COUNT: u32 = 4;
+
+// === Themed Embed Constructors ===
+
+pub proc embed_info(title: str, desc: str): Embed {
+    mut e: Embed = Embed.init();
+    e.set_title(title);
+    e.set_description(desc);
+    e.set_color(COLOR_BLURPLE);
+    e.set_footer("TinoGuard · tinocord v0.2.0");
+    return e;
+}
+
+pub proc embed_success(title: str, desc: str): Embed {
+    mut e: Embed = Embed.init();
+    e.set_title(title);
+    e.set_description(desc);
+    e.set_color(COLOR_GREEN);
+    e.set_footer("TinoGuard · tinocord v0.2.0");
+    return e;
+}
+
+pub proc embed_warn(title: str, desc: str): Embed {
+    mut e: Embed = Embed.init();
+    e.set_title(title);
+    e.set_description(desc);
+    e.set_color(COLOR_YELLOW);
+    e.set_footer("TinoGuard · Safety Confirmation");
+    return e;
+}
+
+pub proc embed_error(title: str, desc: str): Embed {
+    mut e: Embed = Embed.init();
+    e.set_title(title);
+    e.set_description(desc);
+    e.set_color(COLOR_RED);
+    e.set_footer("TinoGuard · Error");
+    return e;
+}
+
+pub proc embed_mod(title: str, desc: str): Embed {
+    mut e: Embed = Embed.init();
+    e.set_title(title);
+    e.set_description(desc);
+    e.set_color(COLOR_FUCHSIA);
+    e.set_footer("TinoGuard · Moderation");
+    return e;
+}
+
+// === Combined Embed + ActionRow Payloads ===
+
+pub proc build_embed_with_row_message_body(content: str, embed: &Embed, row: &ActionRow): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    w.key("embeds");
+    w.begin_array();
+    embed.&.write_json(&mut w);
+    w.end_array();
+
+    w.key("components");
+    w.begin_array();
+    row.&.write_json(&mut w);
+    w.end_array();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_interaction_embed_with_row_body(callback_type: i64, content: str, embed: &Embed, row: &ActionRow, ephemeral: bool): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.field_i64("type", callback_type);
+    w.key("data");
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    if ephemeral {
+        w.field_i64("flags", FLAG_EPHEMERAL);
+    }
+    w.key("embeds");
+    w.begin_array();
+    embed.&.write_json(&mut w);
+    w.end_array();
+
+    w.key("components");
+    w.begin_array();
+    row.&.write_json(&mut w);
+    w.end_array();
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc build_interaction_embed_clear_components_body(embed: &Embed): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.field_i64("type", CALLBACK_UPDATE_MESSAGE);
+    w.key("data");
+    w.begin_object();
+    w.key("embeds");
+    w.begin_array();
+    embed.&.write_json(&mut w);
+    w.end_array();
+    w.key("components");
+    w.begin_array();
+    w.end_array();
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub proc send_embed_with_row(rest: RestClient, channel_id: str, content: str, embed: &Embed, row: &ActionRow): DiscordErr!void {
+    mut path: String = ep.path_channel_messages(channel_id);
+    defer path.deinit();
+    mut body: String = build_embed_with_row_message_body(content, embed, row);
+    defer body.deinit();
+    mut resp: HttpResponse = try rest.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+pub proc reply_interaction_embed_with_row(rest: RestClient, interaction: &InteractionEvent, content: str, embed: &Embed, row: &ActionRow, ephemeral: bool): DiscordErr!void {
+    mut path: String = ix.path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_interaction_embed_with_row_body(CALLBACK_CHANNEL_MESSAGE, content, embed, row, ephemeral);
+    defer body.deinit();
+    mut resp: HttpResponse = try rest.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+pub proc update_interaction_embed_with_row(rest: RestClient, interaction: &InteractionEvent, content: str, embed: &Embed, row: &ActionRow): DiscordErr!void {
+    mut path: String = ix.path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_interaction_embed_with_row_body(CALLBACK_UPDATE_MESSAGE, content, embed, row, false);
+    defer body.deinit();
+    mut resp: HttpResponse = try rest.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+pub proc update_interaction_embed_clear_components(rest: RestClient, interaction: &InteractionEvent, embed: &Embed): DiscordErr!void {
+    mut path: String = ix.path_interaction_callback(interaction.&.id.as_str(), interaction.&.token.as_str());
+    defer path.deinit();
+    mut body: String = build_interaction_embed_clear_components_body(embed);
+    defer body.deinit();
+    mut resp: HttpResponse = try rest.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+}
+
+// === Paginated Help Menu ===
+
+pub proc clamp_help_page(page: u32): u32 {
+    if page < 1 {
+        return 1;
+    }
+    if page > HELP_PAGE_COUNT {
+        return HELP_PAGE_COUNT;
+    }
+    return page;
+}
+
+pub proc build_help_embed(page_raw: u32, prefix: str): Embed {
+    let page: u32 = clamp_help_page(page_raw);
+    mut e: Embed = Embed.init();
+    e.set_color(COLOR_BLURPLE);
+
+    mut footer: String = String.from_str("TinoGuard ");
+    footer.push_str(BOT_VERSION);
+    footer.push_str(" · Page ");
+    footer.push_u64(@cast(u64, page));
+    footer.push_str("/");
+    footer.push_u64(@cast(u64, HELP_PAGE_COUNT));
+    footer.push_str(" · Prefix: ");
+    footer.push_str(prefix);
+    e.set_footer(footer.as_str());
+    footer.deinit();
+
+    if page == 1 {
+        e.set_title("TinoGuard Help — Core & Interactive Framework (M1)");
+        e.set_description("Flagship Discord API v10 test bot powered by pure Tinoc (`tinocord` v0.2.0).");
+        e.add_field("Core Commands", "`!ping` / `/ping` — Health check\n`!help [1-4]` / `/help` — Paginated manual\n`!stats` / `/stats` — Live telemetry\n`!prefix <new>` — Change server prefix", false);
+        e.add_field("Warnings & Safety", "`!warn <@user> [reason]` — Record warning\n`!warnings <@user>` — List active warnings\n`!clearwarns <@user>` — Clear user warnings\n`!confirm-demo` / `/confirm-demo` — Test Confirm/Cancel buttons", false);
+    } else if page == 2 {
+        e.set_title("TinoGuard Help — Messages, Uploads & Polls (M2)");
+        e.set_description("Exercises Phases 3, 5, and 6: multipart uploads, replies/forwards, pins, bulk-delete, and Polls.");
+        e.add_field("Messages & Files (Upcoming M2)", "`!say`, `!reply`, `!forward`, `!edit`, `!pins`, `!pin`, `!unpin`, `!purge`, `!crosspost`, `!upload`", false);
+        e.add_field("Reactions & Polls (Upcoming M2)", "`!poll`, `!endpoll`, `!voters`, `!react`, `!superreact`, `!clearreacts`", false);
+    } else if page == 3 {
+        e.set_title("TinoGuard Help — Channels, Permissions & Threads (M3)");
+        e.set_description("Exercises Phases 1, 7, and 8: 64-bit permission math, overwrites, invites, and Forum/Media threads.");
+        e.add_field("Channels & Invites (Upcoming M3)", "`!chinfo`, `!mkchan`, `!editchan`, `!lock`, `!unlock`, `!invite`, `!dm`, `!permcheck`", false);
+        e.add_field("Threads & Forums (Upcoming M3)", "`!thread`, `!forumpost`, `!archive`, `!lockthread`, `!jointhread`, `!addmember`", false);
+    } else {
+        e.set_title("TinoGuard Help — Guilds, Moderation, Expressions & Self-Test (M4-M5)");
+        e.set_description("Exercises Phases 2, 9, and 10: gradient roles, bulk-ban, Audit Logs, AutoMod, Scheduled Events, Emojis & Stickers.");
+        e.add_field("Guilds & Moderation (Upcoming M4)", "`!serverinfo`, `!whois`, `!timeout`, `!role`, `!bulkban`, `!audit`, `!automod`, `!event`", false);
+        e.add_field("Expressions & Live Suite (Upcoming M4-M5)", "`!emoji-*`, `!sticker-*`, `!cdn`, `!selftest` / `/selftest`", false);
+    }
+    return e;
+}
+
+pub proc build_help_row(page_raw: u32): ActionRow {
+    let page: u32 = clamp_help_page(page_raw);
+    mut prev_page: u32 = page;
+    if page > 1 {
+        prev_page = page - 1;
+    }
+    mut next_page: u32 = page;
+    if page < HELP_PAGE_COUNT {
+        next_page = page + 1;
+    }
+
+    mut prev_id: String = String.from_str("tg:help:page:");
+    prev_id.push_u64(@cast(u64, prev_page));
+    mut next_id: String = String.from_str("tg:help:page:");
+    next_id.push_u64(@cast(u64, next_page));
+
+    mut prev_btn: Button = Button.secondary(prev_id.as_str(), "Prev");
+    if page <= 1 {
+        prev_btn.disabled = true;
+    }
+    mut next_btn: Button = Button.primary(next_id.as_str(), "Next");
+    if page >= HELP_PAGE_COUNT {
+        next_btn.disabled = true;
+    }
+    let close_btn: Button = Button.danger("tg:help:close:0", "Close");
+
+    prev_id.deinit();
+    next_id.deinit();
+
+    mut row: ActionRow = ActionRow.init();
+    row.add_button(prev_btn);
+    row.add_button(next_btn);
+    row.add_button(close_btn);
+    return row;
+}
+
+// === Confirmation Dialog ===
+
+pub proc build_confirm_embed(confirm_id: u64, title: str, details: str, reason: str): Embed {
+    mut e: Embed = embed_warn(title, details);
+    mut cid_s: String = String.from_str("#");
+    cid_s.push_u64(confirm_id);
+    e.add_field("Confirmation ID", cid_s.as_str(), true);
+    cid_s.deinit();
+
+    mut r_str: str = reason;
+    if r_str.len == 0 {
+        r_str = "(none)";
+    }
+    e.add_field("Audit Reason", r_str, true);
+    return e;
+}
+
+pub proc build_confirm_row(confirm_id: u64): ActionRow {
+    mut yes_id: String = String.from_str("tg:confirm:yes:");
+    yes_id.push_u64(confirm_id);
+    mut no_id: String = String.from_str("tg:confirm:no:");
+    no_id.push_u64(confirm_id);
+
+    mut row: ActionRow = ActionRow.init();
+    row.add_button(Button.success(yes_id.as_str(), "Confirm"));
+    row.add_button(Button.secondary(no_id.as_str(), "Cancel"));
+
+    yes_id.deinit();
+    no_id.deinit();
+    return row;
+}
+
+// === Telemetry / Stats Card ===
+
+pub proc build_stats_embed(st: &BotState): Embed {
+    mut e: Embed = embed_info("TinoGuard Runtime Telemetry", "Live counters from the current bot session.");
+
+    mut ver: String = String.from_str(BOT_NAME);
+    ver.push_str(" ");
+    ver.push_str(BOT_VERSION);
+    e.add_field("Version", ver.as_str(), true);
+    ver.deinit();
+
+    e.add_field("Default Prefix", st.&.default_prefix.as_str(), true);
+
+    mut msgs: String = String.from_str("");
+    msgs.push_u64(st.&.messages_seen);
+    e.add_field("Messages Seen", msgs.as_str(), true);
+    msgs.deinit();
+
+    mut pcmds: String = String.from_str("");
+    pcmds.push_u64(st.&.prefix_commands_run);
+    e.add_field("Prefix Commands", pcmds.as_str(), true);
+    pcmds.deinit();
+
+    mut scmds: String = String.from_str("");
+    scmds.push_u64(st.&.slash_commands_run);
+    e.add_field("Slash Commands", scmds.as_str(), true);
+    scmds.deinit();
+
+    mut clicks: String = String.from_str("");
+    clicks.push_u64(st.&.button_clicks_run);
+    e.add_field("Button Clicks", clicks.as_str(), true);
+    clicks.deinit();
+
+    mut warns: String = String.from_str("");
+    warns.push_u64(@cast(u64, st.&.warnings.len()));
+    e.add_field("Warnings Logged", warns.as_str(), true);
+    warns.deinit();
+
+    mut confs: String = String.from_str("");
+    confs.push_u64(@cast(u64, st.&.confirms.len()));
+    e.add_field("Confirmations Created", confs.as_str(), true);
+    confs.deinit();
+
+    mut errs: String = String.from_str("");
+    errs.push_u64(st.&.errors_logged);
+    e.add_field("REST Errors", errs.as_str(), true);
+    errs.deinit();
+
+    return e;
+}

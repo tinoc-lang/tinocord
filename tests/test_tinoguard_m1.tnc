@@ -1,0 +1,145 @@
+//! TinoGuard Milestone 1 built-in `#test` suite:
+//! Tests `examples/tinoguard/parser.tnc`, `state.tnc`, and `ui.tnc`.
+
+import std.collections.string : String;
+import std.string as s;
+import ..examples.tinoguard.state : BotState, DEFAULT_PREFIX;
+import ..examples.tinoguard.parser as pr;
+import ..examples.tinoguard.parser : ParsedCommand, ParsedButtonId;
+import ..examples.tinoguard.ui as ui;
+import ..src.embed : Embed;
+import ..src.components : ActionRow;
+
+#test "tinoguard m1: command parser quotes, --flags, mentions, durations, and button ids"
+proc test_tinoguard_parser(): void {
+    mut pc: ParsedCommand = pr.parse_command("!WARN <@!123456789012345678> \"spamming links\" --reason \"repeated ads\" --dry-run", "!");
+    defer pc.deinit();
+    @assert(pc.matched);
+    @assert(s.eq(pc.name.as_str(), "warn"));
+    @assert(pc.arg_count() == 2);
+
+    mut a0: String = pc.arg(0);
+    defer a0.deinit();
+    mut uid: String = pr.extract_snowflake_id(a0.as_str());
+    defer uid.deinit();
+    @assert(s.eq(uid.as_str(), "123456789012345678"));
+
+    mut a1: String = pc.arg(1);
+    defer a1.deinit();
+    @assert(s.eq(a1.as_str(), "spamming links"));
+
+    mut rsn: String = pc.get_flag("reason");
+    defer rsn.deinit();
+    @assert(s.eq(rsn.as_str(), "repeated ads"));
+    @assert(pc.has_flag("dry-run"));
+
+    // Mention variants
+    mut ch_id: String = pr.extract_snowflake_id("<#987654321098765432>");
+    defer ch_id.deinit();
+    @assert(s.eq(ch_id.as_str(), "987654321098765432"));
+
+    mut role_id: String = pr.extract_snowflake_id("<@&555666777888999000>");
+    defer role_id.deinit();
+    @assert(s.eq(role_id.as_str(), "555666777888999000"));
+
+    mut bad_id: String = pr.extract_snowflake_id("not-a-snowflake");
+    defer bad_id.deinit();
+    @assert(bad_id.len() == 0);
+
+    // Durations
+    @assert(pr.parse_duration_seconds("30s") == 30);
+    @assert(pr.parse_duration_seconds("10m") == 600);
+    @assert(pr.parse_duration_seconds("2h") == 7200);
+    @assert(pr.parse_duration_seconds("7d") == 604800);
+    @assert(pr.parse_duration_seconds("0m") == -1);
+    @assert(pr.parse_duration_seconds("abc") == -1);
+
+    // Button custom_id parser
+    mut bid: ParsedButtonId = pr.parse_button_id("tg:confirm:yes:105");
+    defer bid.deinit();
+    @assert(bid.valid);
+    @assert(s.eq(bid.ns.as_str(), "confirm"));
+    @assert(s.eq(bid.action.as_str(), "yes"));
+    @assert(s.eq(bid.arg.as_str(), "105"));
+}
+
+#test "tinoguard m1: state warnings, per-guild prefix, confirmation ownership, and JSON snapshot"
+proc test_tinoguard_state(): void {
+    mut st: BotState = BotState.init(DEFAULT_PREFIX, 1700000000000);
+    defer st.deinit();
+
+    // Per-guild prefix override
+    mut p1: String = st.prefix_for_guild("g1");
+    @assert(s.eq(p1.as_str(), "!"));
+    p1.deinit();
+
+    st.set_guild_prefix("g1", "?");
+    mut p2: String = st.prefix_for_guild("g1");
+    @assert(s.eq(p2.as_str(), "?"));
+    p2.deinit();
+
+    // Warnings ledger
+    let w1: u64 = st.add_warning("g1", "u1", "mod1", "First warning", 1700000001000);
+    let w2: u64 = st.add_warning("g1", "u1", "mod1", "Second warning", 1700000002000);
+    @assert(w1 == 1);
+    @assert(w2 == 2);
+    @assert(st.count_active_warnings("g1", "u1") == 2);
+
+    mut formatted: String = st.format_user_warnings("g1", "u1", 5);
+    @assert(s.contains(formatted.as_str(), "#1 — First warning"));
+    @assert(s.contains(formatted.as_str(), "#2 — Second warning"));
+    formatted.deinit();
+
+    // Snapshot roundtrip
+    mut snap: String = st.to_json_snapshot();
+    defer snap.deinit();
+    mut st2: BotState = BotState.init("!", 0);
+    defer st2.deinit();
+    @assert(st2.load_json_snapshot(snap.as_str()));
+    @assert(st2.count_active_warnings("g1", "u1") == 2);
+    mut p3: String = st2.prefix_for_guild("g1");
+    @assert(s.eq(p3.as_str(), "?"));
+    p3.deinit();
+
+    // Clear warnings
+    @assert(st.clear_warnings_for_user("g1", "u1") == 2);
+    @assert(st.count_active_warnings("g1", "u1") == 0);
+
+    // Confirmation ownership & single-use consumption
+    let cid: u64 = st.create_confirm("demo", "owner_user", "g1", "c1", "target_x", "testing", 1700000003000);
+    @assert(st.find_confirm_index(cid, "other_user") == -2);
+    let idx: i64 = st.find_confirm_index(cid, "owner_user");
+    @assert(idx >= 0);
+    st.consume_confirm(@cast(usize, idx));
+    @assert(st.find_confirm_index(cid, "owner_user") == -1);
+}
+
+#test "tinoguard m1: UI paginated help, confirm dialog, and Embed+ActionRow serialization"
+proc test_tinoguard_ui(): void {
+    mut help_e: Embed = ui.build_help_embed(1, "!");
+    defer help_e.deinit();
+    mut help_r: ActionRow = ui.build_help_row(1);
+    defer help_r.deinit();
+
+    mut body: String = ui.build_embed_with_row_message_body("", &help_e, &help_r);
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "TinoGuard Help"));
+    @assert(s.contains(body.as_str(), "tg:help:page:2"));
+    @assert(s.contains(body.as_str(), "tg:help:close:0"));
+
+    mut conf_e: Embed = ui.build_confirm_embed(101, "Confirm Purge", "Delete 20 messages?", "cleanup");
+    defer conf_e.deinit();
+    mut conf_r: ActionRow = ui.build_confirm_row(101);
+    defer conf_r.deinit();
+
+    mut cbody: String = ui.build_interaction_embed_with_row_body(4, "", &conf_e, &conf_r, false);
+    defer cbody.deinit();
+    @assert(s.contains(cbody.as_str(), "\"type\":4"));
+    @assert(s.contains(cbody.as_str(), "tg:confirm:yes:101"));
+    @assert(s.contains(cbody.as_str(), "tg:confirm:no:101"));
+
+    mut cleared: String = ui.build_interaction_embed_clear_components_body(&conf_e);
+    defer cleared.deinit();
+    @assert(s.contains(cleared.as_str(), "\"type\":7"));
+    @assert(s.contains(cleared.as_str(), "\"components\":[]"));
+}

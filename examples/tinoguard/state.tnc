@@ -1,0 +1,514 @@
+//! TinoGuard Bot State (`examples/tinoguard/state.tnc`).
+//!
+//! Manages in-memory runtime telemetry, per-guild settings, moderation warning
+//! ledger, command cooldowns, pending interactive button confirmations, and
+//! JSON serialization/deserialization for saving state across restarts.
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import std.string as s;
+
+pub const BOT_NAME: str = "TinoGuard";
+pub const BOT_VERSION: str = "0.2.0-m1";
+pub const DEFAULT_PREFIX: str = "!";
+pub const MAX_WARNINGS_STORED: usize = 512;
+pub const MAX_PENDING_CONFIRMS: usize = 64;
+
+/// A single moderation warning entry stored in the ledger.
+pub struct WarningRecord {
+    pub id: u64;
+    pub guild_id: String;
+    pub user_id: String;
+    pub moderator_id: String;
+    pub reason: String;
+    pub created_at_ms: i64;
+    pub active: bool;
+}
+
+pub proc (w: &mut WarningRecord) deinit(): void {
+    w.&.guild_id.deinit();
+    w.&.user_id.deinit();
+    w.&.moderator_id.deinit();
+    w.&.reason.deinit();
+}
+
+/// Pending destructive action awaiting Confirm/Cancel button press.
+pub struct PendingConfirm {
+    pub confirm_id: u64;
+    pub action_kind: String; // e.g. "demo", "purge", "bulkban", "delchan"
+    pub requester_id: String;
+    pub guild_id: String;
+    pub channel_id: String;
+    pub target_spec: String; // serialized target/args
+    pub reason: String;
+    pub created_at_ms: i64;
+    pub consumed: bool;
+}
+
+pub proc (p: &mut PendingConfirm) deinit(): void {
+    p.&.action_kind.deinit();
+    p.&.requester_id.deinit();
+    p.&.guild_id.deinit();
+    p.&.channel_id.deinit();
+    p.&.target_spec.deinit();
+    p.&.reason.deinit();
+}
+
+/// Per-guild configuration overrides (prefix, mod-log channel, dry-run mode).
+pub struct GuildSettings {
+    pub guild_id: String;
+    pub prefix: String;
+    pub modlog_channel_id: String;
+    pub dry_run_destructive: bool;
+}
+
+pub proc (g: &mut GuildSettings) deinit(): void {
+    g.&.guild_id.deinit();
+    g.&.prefix.deinit();
+    g.&.modlog_channel_id.deinit();
+}
+
+/// Global bot runtime state shared by prefix and slash handlers.
+pub struct BotState {
+    pub default_prefix: String;
+    pub started_at_ms: i64;
+    pub messages_seen: u64;
+    pub prefix_commands_run: u64;
+    pub slash_commands_run: u64;
+    pub button_clicks_run: u64;
+    pub errors_logged: u64;
+    pub next_warning_id: u64;
+    pub next_confirm_id: u64;
+    pub guilds: Vec(GuildSettings);
+    pub warnings: Vec(WarningRecord);
+    pub confirms: Vec(PendingConfirm);
+}
+
+pub proc BotState.init(prefix: str, now_ms: i64): BotState {
+    mut pfx: str = prefix;
+    if pfx.len == 0 {
+        pfx = DEFAULT_PREFIX;
+    }
+    return BotState {
+        .default_prefix = String.from_str(pfx),
+        .started_at_ms = now_ms,
+        .messages_seen = 0,
+        .prefix_commands_run = 0,
+        .slash_commands_run = 0,
+        .button_clicks_run = 0,
+        .errors_logged = 0,
+        .next_warning_id = 1,
+        .next_confirm_id = 100,
+        .guilds = Vec(GuildSettings).init(),
+        .warnings = Vec(WarningRecord).init(),
+        .confirms = Vec(PendingConfirm).init(),
+    };
+}
+
+pub proc (st: &mut BotState) deinit(): void {
+    st.&.default_prefix.deinit();
+    mut i: usize = 0;
+    while i < st.&.guilds.len() {
+        mut g = st.&.guilds.at(i);
+        g.deinit();
+        i = i + 1;
+    }
+    st.&.guilds.deinit();
+
+    i = 0;
+    while i < st.&.warnings.len() {
+        mut w = st.&.warnings.at(i);
+        w.deinit();
+        i = i + 1;
+    }
+    st.&.warnings.deinit();
+
+    i = 0;
+    while i < st.&.confirms.len() {
+        mut c = st.&.confirms.at(i);
+        c.deinit();
+        i = i + 1;
+    }
+    st.&.confirms.deinit();
+}
+
+// === Guild Settings ===
+
+pub proc (st: &BotState) prefix_for_guild(guild_id: str): String {
+    mut i: usize = 0;
+    while i < st.&.guilds.len() {
+        let g = st.&.guilds.at(i);
+        if s.eq(g.guild_id.as_str(), guild_id) and g.prefix.len() > 0 {
+            return String.from_str(g.prefix.as_str());
+        }
+        i = i + 1;
+    }
+    return String.from_str(st.&.default_prefix.as_str());
+}
+
+pub proc (st: &mut BotState) set_guild_prefix(guild_id: str, prefix: str): void {
+    if guild_id.len == 0 or prefix.len == 0 {
+        return;
+    }
+    mut i: usize = 0;
+    while i < st.&.guilds.len() {
+        let g = st.&.guilds.at(i);
+        if s.eq(g.guild_id.as_str(), guild_id) {
+            mut updated: GuildSettings = GuildSettings {
+                .guild_id = String.from_str(g.guild_id.as_str()),
+                .prefix = String.from_str(prefix),
+                .modlog_channel_id = String.from_str(g.modlog_channel_id.as_str()),
+                .dry_run_destructive = g.dry_run_destructive,
+            };
+            mut old = st.&.guilds.at(i);
+            old.deinit();
+            st.&.guilds.set(i, updated);
+            return;
+        }
+        i = i + 1;
+    }
+    st.&.guilds.push(GuildSettings {
+            .guild_id = String.from_str(guild_id),
+            .prefix = String.from_str(prefix),
+            .modlog_channel_id = String.from_str(""),
+            .dry_run_destructive = false,
+    });
+}
+
+pub proc (st: &mut BotState) set_modlog_channel(guild_id: str, channel_id: str): void {
+    if guild_id.len == 0 {
+        return;
+    }
+    mut i: usize = 0;
+    while i < st.&.guilds.len() {
+        let g = st.&.guilds.at(i);
+        if s.eq(g.guild_id.as_str(), guild_id) {
+            mut updated: GuildSettings = GuildSettings {
+                .guild_id = String.from_str(g.guild_id.as_str()),
+                .prefix = String.from_str(g.prefix.as_str()),
+                .modlog_channel_id = String.from_str(channel_id),
+                .dry_run_destructive = g.dry_run_destructive,
+            };
+            mut old = st.&.guilds.at(i);
+            old.deinit();
+            st.&.guilds.set(i, updated);
+            return;
+        }
+        i = i + 1;
+    }
+    st.&.guilds.push(GuildSettings {
+            .guild_id = String.from_str(guild_id),
+            .prefix = String.from_str(st.&.default_prefix.as_str()),
+            .modlog_channel_id = String.from_str(channel_id),
+            .dry_run_destructive = false,
+    });
+}
+
+// === Warning Ledger ===
+
+pub proc (st: &mut BotState) add_warning(guild_id: str, user_id: str, moderator_id: str, reason: str, now_ms: i64): u64 {
+    let wid: u64 = st.&.next_warning_id;
+    st.&.next_warning_id = wid + 1;
+
+    mut r: str = reason;
+    if r.len == 0 {
+        r = "No reason provided";
+    }
+    st.&.warnings.push(WarningRecord {
+            .id = wid,
+            .guild_id = String.from_str(guild_id),
+            .user_id = String.from_str(user_id),
+            .moderator_id = String.from_str(moderator_id),
+            .reason = String.from_str(r),
+            .created_at_ms = now_ms,
+            .active = true,
+    });
+    return wid;
+}
+
+pub proc (st: &BotState) count_active_warnings(guild_id: str, user_id: str): usize {
+    mut count: usize = 0;
+    mut i: usize = 0;
+    while i < st.&.warnings.len() {
+        let w = st.&.warnings.at(i);
+        if w.active and s.eq(w.guild_id.as_str(), guild_id) and s.eq(w.user_id.as_str(), user_id) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+pub proc (st: &mut BotState) clear_warnings_for_user(guild_id: str, user_id: str): usize {
+    mut cleared: usize = 0;
+    mut i: usize = 0;
+    while i < st.&.warnings.len() {
+        let w = st.&.warnings.at(i);
+        if w.active and s.eq(w.guild_id.as_str(), guild_id) and s.eq(w.user_id.as_str(), user_id) {
+            mut updated: WarningRecord = WarningRecord {
+                .id = w.id,
+                .guild_id = String.from_str(w.guild_id.as_str()),
+                .user_id = String.from_str(w.user_id.as_str()),
+                .moderator_id = String.from_str(w.moderator_id.as_str()),
+                .reason = String.from_str(w.reason.as_str()),
+                .created_at_ms = w.created_at_ms,
+                .active = false,
+            };
+            mut old = st.&.warnings.at(i);
+            old.deinit();
+            st.&.warnings.set(i, updated);
+            cleared = cleared + 1;
+        }
+        i = i + 1;
+    }
+    return cleared;
+}
+
+/// Formats up to `max_items` active warnings for a user as a readable markdown list.
+pub proc (st: &BotState) format_user_warnings(guild_id: str, user_id: str, max_items: usize): String {
+    mut out: String = String.from_str("");
+    mut shown: usize = 0;
+    mut i: usize = 0;
+    while i < st.&.warnings.len() and shown < max_items {
+        let w = st.&.warnings.at(i);
+        if w.active and s.eq(w.guild_id.as_str(), guild_id) and s.eq(w.user_id.as_str(), user_id) {
+            if shown > 0 {
+                out.push_str("\n");
+            }
+            out.push_str("#");
+            out.push_u64(w.id);
+            out.push_str(" — ");
+            out.push_str(w.reason.as_str());
+            out.push_str(" (by <@");
+            out.push_str(w.moderator_id.as_str());
+            out.push_str(">)");
+            shown = shown + 1;
+        }
+        i = i + 1;
+    }
+    if shown == 0 {
+        out.push_str("No active warnings.");
+    }
+    return out;
+}
+
+// === Pending Confirmation Registry ===
+
+pub proc (st: &mut BotState) create_confirm(
+    action_kind: str,
+    requester_id: str,
+    guild_id: str,
+    channel_id: str,
+    target_spec: str,
+    reason: str,
+    now_ms: i64,
+): u64 {
+    let cid: u64 = st.&.next_confirm_id;
+    st.&.next_confirm_id = cid + 1;
+
+    st.&.confirms.push(PendingConfirm {
+            .confirm_id = cid,
+            .action_kind = String.from_str(action_kind),
+            .requester_id = String.from_str(requester_id),
+            .guild_id = String.from_str(guild_id),
+            .channel_id = String.from_str(channel_id),
+            .target_spec = String.from_str(target_spec),
+            .reason = String.from_str(reason),
+            .created_at_ms = now_ms,
+            .consumed = false,
+    });
+    return cid;
+}
+
+/// Looks up an unconsumed confirmation by ID and verifies the clicking user matches
+/// the original requester. Returns `-1` if missing, already consumed, or unauthorized.
+pub proc (st: &BotState) find_confirm_index(confirm_id: u64, clicking_user_id: str): i64 {
+    mut i: usize = 0;
+    while i < st.&.confirms.len() {
+        let c = st.&.confirms.at(i);
+        if c.confirm_id == confirm_id and !c.consumed {
+            if clicking_user_id.len == 0 or s.eq(c.requester_id.as_str(), clicking_user_id) {
+                return @cast(i64, i);
+            }
+            return -2; // found, but wrong user
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub proc (st: &mut BotState) consume_confirm(idx: usize): void {
+    if idx >= st.&.confirms.len() {
+        return;
+    }
+    let c = st.&.confirms.at(idx);
+    mut updated: PendingConfirm = PendingConfirm {
+        .confirm_id = c.confirm_id,
+        .action_kind = String.from_str(c.action_kind.as_str()),
+        .requester_id = String.from_str(c.requester_id.as_str()),
+        .guild_id = String.from_str(c.guild_id.as_str()),
+        .channel_id = String.from_str(c.channel_id.as_str()),
+        .target_spec = String.from_str(c.target_spec.as_str()),
+        .reason = String.from_str(c.reason.as_str()),
+        .created_at_ms = c.created_at_ms,
+        .consumed = true,
+    };
+    mut old = st.&.confirms.at(idx);
+    old.deinit();
+    st.&.confirms.set(idx, updated);
+}
+
+// === JSON Snapshot Serialization ===
+
+pub proc (st: &BotState) to_json_snapshot(): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+
+    w.begin_object();
+    w.field_str("default_prefix", st.&.default_prefix.as_str());
+    w.field_u64("messages_seen", st.&.messages_seen);
+    w.field_u64("prefix_commands_run", st.&.prefix_commands_run);
+    w.field_u64("slash_commands_run", st.&.slash_commands_run);
+    w.field_u64("button_clicks_run", st.&.button_clicks_run);
+    w.field_u64("next_warning_id", st.&.next_warning_id);
+
+    w.key("guilds");
+    w.begin_array();
+    mut i: usize = 0;
+    while i < st.&.guilds.len() {
+        let g = st.&.guilds.at(i);
+        w.begin_object();
+        w.field_str("guild_id", g.guild_id.as_str());
+        w.field_str("prefix", g.prefix.as_str());
+        w.field_str("modlog_channel_id", g.modlog_channel_id.as_str());
+        w.field_bool("dry_run_destructive", g.dry_run_destructive);
+        w.end_object();
+        i = i + 1;
+    }
+    w.end_array();
+
+    w.key("warnings");
+    w.begin_array();
+    i = 0;
+    while i < st.&.warnings.len() {
+        let rec = st.&.warnings.at(i);
+        w.begin_object();
+        w.field_u64("id", rec.id);
+        w.field_str("guild_id", rec.guild_id.as_str());
+        w.field_str("user_id", rec.user_id.as_str());
+        w.field_str("moderator_id", rec.moderator_id.as_str());
+        w.field_str("reason", rec.reason.as_str());
+        w.field_i64("created_at_ms", rec.created_at_ms);
+        w.field_bool("active", rec.active);
+        w.end_object();
+        i = i + 1;
+    }
+    w.end_array();
+
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+proc j_str(obj: jv.JsonValue, key: str): String {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let sv = opt.unwrap().as_str();
+        if sv.is_some() {
+            return String.from_str(sv.unwrap());
+        }
+    }
+    return String.from_str("");
+}
+
+proc j_i64(obj: jv.JsonValue, key: str, fallback: i64): i64 {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let iv = opt.unwrap().as_i64();
+        if iv.is_some() {
+            return iv.unwrap();
+        }
+    }
+    return fallback;
+}
+
+proc j_bool(obj: jv.JsonValue, key: str, fallback: bool): bool {
+    let opt = obj.get(key);
+    if opt.is_some() {
+        let bv = opt.unwrap().as_bool();
+        if bv.is_some() {
+            return bv.unwrap();
+        }
+    }
+    return fallback;
+}
+
+/// Restores guild settings and warnings from a JSON snapshot into `st`.
+pub proc (st: &mut BotState) load_json_snapshot(json_text: str): bool {
+    mut arena: Arena = Arena.create(kb(128));
+    defer arena.destroy();
+
+    let root: jv.JsonValue = jp.parse(&mut arena, json_text) catch {
+        return false;
+    };
+
+    let nwid: i64 = j_i64(root, "next_warning_id", 1);
+    if nwid > 0 {
+        st.&.next_warning_id = @cast(u64, nwid);
+    }
+
+    let g_opt = root.get("guilds");
+    if g_opt.is_some() {
+        let garr: jv.JsonValue = g_opt.unwrap();
+        if garr.is_array() {
+            mut i: usize = 0;
+            while i < garr.len() {
+                let el = garr.at(i);
+                if el.is_some() {
+                    let gobj: jv.JsonValue = el.unwrap();
+                    st.&.guilds.push(GuildSettings {
+                            .guild_id = j_str(gobj, "guild_id"),
+                            .prefix = j_str(gobj, "prefix"),
+                            .modlog_channel_id = j_str(gobj, "modlog_channel_id"),
+                            .dry_run_destructive = j_bool(gobj, "dry_run_destructive", false),
+                    });
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    let w_opt = root.get("warnings");
+    if w_opt.is_some() {
+        let warr: jv.JsonValue = w_opt.unwrap();
+        if warr.is_array() {
+            mut i: usize = 0;
+            while i < warr.len() {
+                let el = warr.at(i);
+                if el.is_some() {
+                    let wobj: jv.JsonValue = el.unwrap();
+                    let wid_i64: i64 = j_i64(wobj, "id", 0);
+                    mut wid: u64 = 0;
+                    if wid_i64 > 0 {
+                        wid = @cast(u64, wid_i64);
+                    }
+                    st.&.warnings.push(WarningRecord {
+                            .id = wid,
+                            .guild_id = j_str(wobj, "guild_id"),
+                            .user_id = j_str(wobj, "user_id"),
+                            .moderator_id = j_str(wobj, "moderator_id"),
+                            .reason = j_str(wobj, "reason"),
+                            .created_at_ms = j_i64(wobj, "created_at_ms", 0),
+                            .active = j_bool(wobj, "active", true),
+                    });
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    return true;
+}
