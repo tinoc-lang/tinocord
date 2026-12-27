@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.2.0-dev (Phase 1/20).
+//! Version: 0.2.0-dev (Phase 2/20).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -9,8 +9,8 @@ pub import .flags : MessageFlags, ChannelFlags, GuildMemberFlags, MSG_FLAG_CROSS
 pub import .patch : PatchState, PatchStr, PatchI64, PatchU64, PatchBool, PatchSnowflake, PatchPermissions, write_patch_str, write_patch_i64, write_patch_u64, write_patch_bool, write_patch_snowflake, write_patch_permissions;
 pub import .config : DiscordConfig, VERSION, API_VERSION, API_HOST, API_BASE_PATH, GATEWAY_HOST, GATEWAY_QUERY, USER_AGENT, validate_token, build_auth_header;
 pub import .tls : TlsStream, openssl_self_test;
-pub import .rest : HttpResponse, RestClient, find_header, build_request, parse_status_code, decode_chunked, parse_response;
-pub import .ratelimit : RateLimitInfo, RateLimiter, parse_seconds_to_ms, parse_retry_after_from_json, parse_rate_limit, retry_delay_ms;
+pub import .rest : MAX_AUDIT_LOG_REASON_LEN, HttpResponse, RequestOptions, RestClient, map_http_status_err, utf8_char_count, encode_audit_log_reason, find_header, build_request, build_request_with_options, parse_status_code, decode_chunked, parse_response;
+pub import .ratelimit : GLOBAL_RATE_LIMIT_PER_SEC, GLOBAL_WINDOW_MS, RateLimitScope, RateLimitInfo, RateLimiter, parse_rate_limit_scope, parse_seconds_to_ms, parse_retry_after_from_json, parse_rate_limit, retry_delay_ms, strip_api_prefix, is_interaction_route, extract_major_param, normalize_route_template, route_key_for;
 pub import .endpoints : BotUser, GatewayBotInfo, SentMessage, path_me, path_gateway_bot, path_channel_messages, path_channel_message, path_add_reaction, build_message_body, parse_bot_user, parse_gateway_bot, parse_sent_message, get_current_user, get_gateway_bot, send_message, edit_message, delete_message, add_reaction;
 pub import .ws : WS_MAGIC, OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, WsFrame, WsClient, compute_accept_key, generate_sec_key, build_upgrade_request, verify_handshake_response, encode_client_frame, decode_frame_from_bytes, parse_close_code, parse_close_reason;
 pub import .gateway_proto : GW_DISPATCH, GW_HEARTBEAT, GW_IDENTIFY, GW_PRESENCE_UPDATE, GW_VOICE_STATE_UPDATE, GW_RESUME, GW_RECONNECT, GW_REQUEST_GUILD_MEMBERS, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK, GatewayPacket, build_heartbeat, build_identify, build_resume, parse_packet, is_fatal_close_code, close_code_description;

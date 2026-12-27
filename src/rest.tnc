@@ -1,10 +1,14 @@
 //! HTTPS REST client for Discord API v10 (`tinocord.rest`).
 
 import std.collections.string : String;
+import std.encoding.url as url_enc;
 import std.string as s;
 import .error : DiscordErr;
 import .config : DiscordConfig, API_BASE_PATH, build_auth_header;
 import .tls : TlsStream;
+
+/// Discord maximum character count for `X-Audit-Log-Reason` (1–512 UTF-8 chars).
+pub const MAX_AUDIT_LOG_REASON_LEN: usize = 512;
 
 /// Parsed HTTP/1.1 response from Discord's REST API.
 pub struct HttpResponse {
@@ -20,6 +24,79 @@ pub proc (r: HttpResponse) is_ok(): bool {
 pub proc (r: &mut HttpResponse) deinit(): void {
     r.&.raw_headers.deinit();
     r.&.body.deinit();
+}
+
+/// Maps a non-2xx HTTP status code to the most specific `DiscordErr`.
+pub proc map_http_status_err(status: u16): DiscordErr {
+    if status == 401 {
+        return DiscordErr.Unauthorized;
+    }
+    if status == 403 {
+        return DiscordErr.Forbidden;
+    }
+    if status == 404 {
+        return DiscordErr.NotFound;
+    }
+    if status == 413 {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if status == 429 {
+        return DiscordErr.RateLimited;
+    }
+    return DiscordErr.HttpError;
+}
+
+/// Counts UTF-8 Unicode scalar values (characters) in `text`.
+pub proc utf8_char_count(text: str): usize {
+    mut count: usize = 0;
+    mut i: usize = 0;
+    while i < text.len {
+        let b: u8 = text[i];
+        // Count leading bytes (anything other than 10xxxxxx continuation bytes)
+        if (b & 0xC0) != 0x80 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+/// Validates (1–512 UTF-8 characters) and URL-encodes an `X-Audit-Log-Reason` header value.
+pub proc encode_audit_log_reason(reason: str): DiscordErr!String {
+    let chars: usize = utf8_char_count(reason);
+    if chars == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if chars > MAX_AUDIT_LOG_REASON_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    return url_enc.encode_component(reason);
+}
+
+/// Optional per-request configuration for `build_request_with_options` and `RestClient`.
+pub struct RequestOptions {
+    pub audit_reason: str;
+    pub content_type: str;
+    pub extra_headers: str;
+    pub use_auth: bool;
+}
+
+pub proc RequestOptions.default(): RequestOptions {
+    return RequestOptions {
+        .audit_reason = "",
+        .content_type = "",
+        .extra_headers = "",
+        .use_auth = true,
+    };
+}
+
+pub proc RequestOptions.with_reason(reason: str): RequestOptions {
+    return RequestOptions {
+        .audit_reason = reason,
+        .content_type = "",
+        .extra_headers = "",
+        .use_auth = true,
+    };
 }
 
 /// Finds a response header value using case-insensitive ASCII matching.
@@ -53,8 +130,16 @@ pub proc (r: &HttpResponse) get_header(name: str): str {
     return find_header(r.&.raw_headers.as_str(), name);
 }
 
-/// Builds a raw HTTP/1.1 request for `discord.com/api/v10<path>`.
-pub proc build_request(cfg: DiscordConfig, method: str, path: str, json_body: str): String {
+/// Builds a raw HTTP/1.1 request for `discord.com/api/v10<path>` with optional
+/// `X-Audit-Log-Reason`, custom `Content-Type` (e.g. multipart), and extra headers.
+pub proc build_request_with_options(cfg: DiscordConfig, method: str, path: str, body: str, opts: RequestOptions): DiscordErr!String {
+    mut encoded_reason: String = String.init();
+    defer encoded_reason.deinit();
+    if opts.audit_reason.len > 0 {
+        encoded_reason.deinit();
+        encoded_reason = try encode_audit_log_reason(opts.audit_reason);
+    }
+
     mut req: String = String.init();
     req.push_str(method);
     req.push_byte(32); // ' '
@@ -67,27 +152,59 @@ pub proc build_request(cfg: DiscordConfig, method: str, path: str, json_body: st
     req.push_str(path);
     req.push_str(" HTTP/1.1\r\nHost: ");
     req.push_str(cfg.api_host);
-    req.push_str("\r\nAuthorization: ");
-    mut auth: String = build_auth_header(cfg.token);
-    defer auth.deinit();
-    req.push_str(auth.as_str());
-    req.push_str("\r\nUser-Agent: ");
+    req.push_str("\r\n");
+
+    if opts.use_auth {
+        req.push_str("Authorization: ");
+        mut auth: String = build_auth_header(cfg.token);
+        defer auth.deinit();
+        req.push_str(auth.as_str());
+        req.push_str("\r\n");
+    }
+
+    req.push_str("User-Agent: ");
     req.push_str(cfg.user_agent);
     req.push_str("\r\nAccept: application/json\r\n");
 
-    if json_body.len > 0 {
-        req.push_str("Content-Type: application/json\r\nContent-Length: ");
-        req.push_u64(@cast(u64, json_body.len));
+    if encoded_reason.len() > 0 {
+        req.push_str("X-Audit-Log-Reason: ");
+        req.push_str(encoded_reason.as_str());
+        req.push_str("\r\n");
+    }
+
+    if opts.extra_headers.len > 0 {
+        req.push_str(opts.extra_headers);
+        if !s.ends_with(opts.extra_headers, "\r\n") {
+            req.push_str("\r\n");
+        }
+    }
+
+    if body.len > 0 {
+        req.push_str("Content-Type: ");
+        if opts.content_type.len > 0 {
+            req.push_str(opts.content_type);
+        } else {
+            req.push_str("application/json");
+        }
+        req.push_str("\r\nContent-Length: ");
+        req.push_u64(@cast(u64, body.len));
         req.push_str("\r\n");
     } else if s.eq(method, "POST") or s.eq(method, "PUT") or s.eq(method, "PATCH") {
         req.push_str("Content-Length: 0\r\n");
     }
 
     req.push_str("Connection: close\r\n\r\n");
-    if json_body.len > 0 {
-        req.push_str(json_body);
+    if body.len > 0 {
+        req.push_str(body);
     }
     return req;
+}
+
+/// Builds a raw HTTP/1.1 request for `discord.com/api/v10<path>`.
+pub proc build_request(cfg: DiscordConfig, method: str, path: str, json_body: str): String {
+    return build_request_with_options(cfg, method, path, json_body, RequestOptions.default()) catch {
+        return String.init();
+    };
 }
 
 /// Parses the 3-digit HTTP status code from the response status line.
@@ -213,23 +330,25 @@ pub proc RestClient.new(cfg: DiscordConfig): RestClient {
     return RestClient { .cfg = cfg };
 }
 
-/// Sends an HTTPS request to Discord API v10 and returns the parsed response.
-pub proc (c: RestClient) request(method: str, path: str, json_body: str): DiscordErr!HttpResponse {
-    try c.cfg.validate();
+/// Sends an HTTPS request to Discord API v10 with custom `RequestOptions`.
+pub proc (c: RestClient) request_with_options(method: str, path: str, body: str, opts: RequestOptions): DiscordErr!HttpResponse {
+    if opts.use_auth {
+        try c.cfg.validate();
+    }
+
+    mut req: String = try build_request_with_options(c.cfg, method, path, body, opts);
+    defer req.deinit();
 
     mut tls: TlsStream = try TlsStream.connect(c.cfg.api_host, c.cfg.api_port);
     defer tls.close();
     tls.set_read_timeout_ms(10000);
 
-    mut req: String = build_request(c.cfg, method, path, json_body);
-    defer req.deinit();
     try tls.write_str(req.as_str());
 
     mut raw: String = String.init();
     defer raw.deinit();
     mut chunk: [4096]u8 = [0; 4096];
     let max_bytes: usize = 4194304; // 4 MiB safety cap
-
     while raw.len() < max_bytes {
         let n: usize = tls.read(chunk[0..4096]) catch {
             break;
@@ -250,6 +369,16 @@ pub proc (c: RestClient) request(method: str, path: str, json_body: str): Discor
     return parse_response(raw.as_str());
 }
 
+/// Sends an HTTPS request to Discord API v10 and returns the parsed response.
+pub proc (c: RestClient) request(method: str, path: str, json_body: str): DiscordErr!HttpResponse {
+    return c.request_with_options(method, path, json_body, RequestOptions.default());
+}
+
+/// Sends an HTTPS request with an URL-encoded `X-Audit-Log-Reason` header.
+pub proc (c: RestClient) request_with_reason(method: str, path: str, json_body: str, reason: str): DiscordErr!HttpResponse {
+    return c.request_with_options(method, path, json_body, RequestOptions.with_reason(reason));
+}
+
 pub proc (c: RestClient) get(path: str): DiscordErr!HttpResponse {
     return c.request("GET", path, "");
 }
@@ -268,4 +397,20 @@ pub proc (c: RestClient) put(path: str, json_body: str): DiscordErr!HttpResponse
 
 pub proc (c: RestClient) delete(path: str): DiscordErr!HttpResponse {
     return c.request("DELETE", path, "");
+}
+
+pub proc (c: RestClient) post_with_reason(path: str, json_body: str, reason: str): DiscordErr!HttpResponse {
+    return c.request_with_reason("POST", path, json_body, reason);
+}
+
+pub proc (c: RestClient) patch_with_reason(path: str, json_body: str, reason: str): DiscordErr!HttpResponse {
+    return c.request_with_reason("PATCH", path, json_body, reason);
+}
+
+pub proc (c: RestClient) put_with_reason(path: str, json_body: str, reason: str): DiscordErr!HttpResponse {
+    return c.request_with_reason("PUT", path, json_body, reason);
+}
+
+pub proc (c: RestClient) delete_with_reason(path: str, reason: str): DiscordErr!HttpResponse {
+    return c.request_with_reason("DELETE", path, "", reason);
 }

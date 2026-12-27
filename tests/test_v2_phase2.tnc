@@ -1,0 +1,217 @@
+//! Phase 2 (v0.2.0) built-in `#test` suite for tinocord:
+//! REST Rate-Limit (`X-RateLimit-Bucket` + major params + `X-RateLimit-Scope` +
+//! 50 req/s global sliding window with interaction exemption) and `X-Audit-Log-Reason`.
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.config : DiscordConfig;
+import ..src.intents : Intents;
+import ..src.error : DiscordErr;
+import ..src.rest as rest;
+import ..src.rest : HttpResponse, RequestOptions, MAX_AUDIT_LOG_REASON_LEN;
+import ..src.ratelimit as rl_mod;
+import ..src.ratelimit : RateLimitInfo, RateLimitScope, RateLimiter, GLOBAL_RATE_LIMIT_PER_SEC;
+
+proc is_bad_reason(reason: str): bool {
+    mut s_out: String = rest.encode_audit_log_reason(reason) catch {
+        return true;
+    };
+    s_out.deinit();
+    return false;
+}
+
+#test "v2 phase2: X-RateLimit-Scope parsing (user, global, shared)"
+proc test_rate_limit_scope(): void {
+    let raw_user: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: b1\r\nX-RateLimit-Remaining: 4\r\nX-RateLimit-Scope: user\r\n\r\n{}";
+    mut r1: HttpResponse = rest.parse_response(raw_user);
+    defer r1.deinit();
+    mut i1: RateLimitInfo = rl_mod.parse_rate_limit(&r1);
+    defer i1.deinit();
+    @assert(i1.scope == RateLimitScope.User);
+    @assert(!i1.is_global);
+    @assert(s.eq(i1.scope.to_str(), "user"));
+
+    let raw_shared: str = "HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Scope: shared\r\nRetry-After: 2.5\r\n\r\n{\"retry_after\":2.5,\"global\":false}";
+    mut r2: HttpResponse = rest.parse_response(raw_shared);
+    defer r2.deinit();
+    mut i2: RateLimitInfo = rl_mod.parse_rate_limit(&r2);
+    defer i2.deinit();
+    @assert(i2.scope == RateLimitScope.Shared);
+    @assert(!i2.is_global);
+    @assert(rl_mod.retry_delay_ms(429, &i2) == 2500);
+
+    // JSON global:true fallback even without X-RateLimit-Global header
+    let raw_glob: str = "HTTP/1.1 429 Too Many Requests\r\n\r\n{\"retry_after\":0.75,\"global\":true}";
+    mut r3: HttpResponse = rest.parse_response(raw_glob);
+    defer r3.deinit();
+    mut i3: RateLimitInfo = rl_mod.parse_rate_limit(&r3);
+    defer i3.deinit();
+    @assert(i3.scope == RateLimitScope.Global);
+    @assert(i3.is_global);
+    @assert(rl_mod.retry_delay_ms(429, &i3) == 750);
+}
+
+#test "v2 phase2: major param extraction, route normalization, and interaction exemption"
+proc test_route_normalization(): void {
+    mut m1: String = rl_mod.extract_major_param("/api/v10/channels/12345/messages/67890?limit=50");
+    defer m1.deinit();
+    @assert(s.eq(m1.as_str(), "channel:12345"));
+
+    mut m2: String = rl_mod.extract_major_param("/guilds/999/bans/888");
+    defer m2.deinit();
+    @assert(s.eq(m2.as_str(), "guild:999"));
+
+    mut m3: String = rl_mod.extract_major_param("/webhooks/111/tok_xyz/messages/@original");
+    defer m3.deinit();
+    @assert(s.eq(m3.as_str(), "webhook:111:tok_xyz"));
+
+    mut m4: String = rl_mod.extract_major_param("/users/@me");
+    defer m4.deinit();
+    @assert(s.eq(m4.as_str(), "global"));
+
+    mut t1: String = rl_mod.normalize_route_template("DELETE", "/channels/12345/messages/67890");
+    defer t1.deinit();
+    @assert(s.eq(t1.as_str(), "DELETE /channels/{channel_id}/messages/{id}"));
+
+    mut t2: String = rl_mod.normalize_route_template("PUT", "/channels/12345/messages/67890/reactions/%F0%9F%91%8D/@me");
+    defer t2.deinit();
+    @assert(s.eq(t2.as_str(), "PUT /channels/{channel_id}/messages/{id}/reactions/{emoji}/@me"));
+
+    @assert(rl_mod.is_interaction_route("/interactions/123/tok_abc/callback"));
+    @assert(rl_mod.is_interaction_route("/api/v10/webhooks/123/tok_abc/messages/@original"));
+    @assert(!rl_mod.is_interaction_route("/webhooks/123"));
+    @assert(!rl_mod.is_interaction_route("/channels/123/messages"));
+}
+
+#test "v2 phase2: bucket hash sharing across routes with same major param and isolation across channels"
+proc test_bucket_hash_and_major_param(): void {
+    mut limiter: RateLimiter = RateLimiter.init();
+    defer limiter.deinit();
+
+    // Two different routes that Discord maps to the same X-RateLimit-Bucket hash
+    let raw_a: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: hash_chan_ops\r\nX-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 1\r\nX-RateLimit-Reset-After: 3.0\r\n\r\n{}";
+    mut ra: HttpResponse = rest.parse_response(raw_a);
+    defer ra.deinit();
+    mut ia: RateLimitInfo = rl_mod.parse_rate_limit(&ra);
+    defer ia.deinit();
+
+    // First learn hash on both route templates for channel 100
+    limiter.record_request("POST", "/channels/100/messages", &ia, 200, 1000);
+    limiter.record_request("PATCH", "/channels/100/messages/999", &ia, 200, 1000);
+
+    mut learned: String = limiter.mapped_bucket_hash("POST", "/channels/200/messages");
+    defer learned.deinit();
+    @assert(s.eq(learned.as_str(), "hash_chan_ops"));
+
+    // Now exhaust bucket on POST /channels/100/messages
+    let raw_zero: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: hash_chan_ops\r\nX-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 2.0\r\n\r\n{}";
+    mut rz: HttpResponse = rest.parse_response(raw_zero);
+    defer rz.deinit();
+    mut iz: RateLimitInfo = rl_mod.parse_rate_limit(&rz);
+    defer iz.deinit();
+
+    limiter.record_request("POST", "/channels/100/messages", &iz, 200, 2000);
+
+    // Same bucket hash + same channel 100 -> blocked on PATCH too
+    @assert(limiter.wait_ms_for_request("PATCH", "/channels/100/messages/555", 2500) == 1500);
+    // Same bucket hash + DIFFERENT channel 200 -> NOT blocked!
+    @assert(limiter.wait_ms_for_request("POST", "/channels/200/messages", 2500) == 0);
+}
+
+#test "v2 phase2: shared 429 does not poison global or bucket state"
+proc test_shared_429_isolation(): void {
+    mut limiter: RateLimiter = RateLimiter.init();
+    defer limiter.deinit();
+
+    let raw_ok: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: b_msg\r\nX-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 4\r\nX-RateLimit-Reset-After: 5.0\r\n\r\n{}";
+    mut r_ok: HttpResponse = rest.parse_response(raw_ok);
+    defer r_ok.deinit();
+    mut i_ok: RateLimitInfo = rl_mod.parse_rate_limit(&r_ok);
+    defer i_ok.deinit();
+    limiter.record_request("POST", "/channels/100/messages", &i_ok, 200, 1000);
+
+    let raw_shared: str = "HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Scope: shared\r\nRetry-After: 3.0\r\n\r\n{\"retry_after\":3.0,\"global\":false}";
+    mut r_sh: HttpResponse = rest.parse_response(raw_shared);
+    defer r_sh.deinit();
+    mut i_sh: RateLimitInfo = rl_mod.parse_rate_limit(&r_sh);
+    defer i_sh.deinit();
+
+    limiter.record_request("POST", "/channels/100/messages", &i_sh, 429, 1200);
+    @assert(limiter.shared_429_count == 1);
+    @assert(limiter.global_reset_at_ms == 0);
+    @assert(limiter.wait_ms_for_request("POST", "/channels/100/messages", 1200) == 0);
+    @assert(limiter.wait_ms_for_request("GET", "/users/@me", 1200) == 0);
+}
+
+#test "v2 phase2: 50 req/s global sliding window and interaction exemption"
+proc test_global_50_per_sec_window(): void {
+    mut limiter: RateLimiter = RateLimiter.init();
+    defer limiter.deinit();
+
+    mut i: usize = 0;
+    while i < GLOBAL_RATE_LIMIT_PER_SEC {
+        limiter.on_send("/channels/100/messages", 10000 + @cast(u64, i * 10));
+        i = i + 1;
+    }
+
+    // At t=10600, oldest request was at 10000 -> must wait 400 ms for normal routes
+    @assert(limiter.global_window_wait_ms(10600) == 400);
+    @assert(limiter.wait_ms_for_request("GET", "/users/@me", 10600) == 400);
+
+    // Interaction routes are exempt from the 50 req/s global limit!
+    @assert(limiter.wait_ms_for_request("POST", "/interactions/1/tok/callback", 10600) == 0);
+    @assert(limiter.wait_ms_for_request("PATCH", "/webhooks/1/tok/messages/@original", 10600) == 0);
+
+    // Once past 11000 ms, normal routes are unblocked again
+    @assert(limiter.wait_ms_for_request("GET", "/users/@me", 11000) == 0);
+}
+
+#test "v2 phase2: X-Audit-Log-Reason encoding, validation, and request options"
+proc test_audit_log_reason_and_request_options(): void {
+    mut enc: String = rest.encode_audit_log_reason("Spamming links!\r\nSecond line") catch {
+        @assert(false);
+        return;
+    };
+    defer enc.deinit();
+    @assert(s.eq(enc.as_str(), "Spamming%20links%21%0D%0ASecond%20line"));
+
+    // Empty reason must fail
+    @assert(is_bad_reason(""));
+
+    // >512 chars must fail, while exact 512 chars must succeed
+    mut exact_s: String = String.init();
+    defer exact_s.deinit();
+    mut k: usize = 0;
+    while k < MAX_AUDIT_LOG_REASON_LEN {
+        exact_s.push_byte(97); // 'a'
+        k = k + 1;
+    }
+    @assert(!is_bad_reason(exact_s.as_str()));
+    exact_s.push_byte(97); // 513 chars
+    @assert(is_bad_reason(exact_s.as_str()));
+
+    // Request builder with audit reason + custom Content-Type
+    let cfg: DiscordConfig = DiscordConfig.new("my_test_token_1234567890", Intents.default_non_privileged());
+    let opts: RequestOptions = RequestOptions {
+        .audit_reason = "Rule #1 violation",
+        .content_type = "multipart/form-data; boundary=tino123",
+        .extra_headers = "X-Custom: ok",
+        .use_auth = true,
+    };
+    mut req: String = rest.build_request_with_options(cfg, "DELETE", "/guilds/1/bans/2", "body", opts) catch {
+        @assert(false);
+        return;
+    };
+    defer req.deinit();
+    @assert(s.contains(req.as_str(), "X-Audit-Log-Reason: Rule%20%231%20violation\r\n"));
+    @assert(s.contains(req.as_str(), "Content-Type: multipart/form-data; boundary=tino123\r\n"));
+    @assert(s.contains(req.as_str(), "X-Custom: ok\r\n"));
+
+    // Status error mapping
+    @assert(rest.map_http_status_err(401) == DiscordErr.Unauthorized);
+    @assert(rest.map_http_status_err(403) == DiscordErr.Forbidden);
+    @assert(rest.map_http_status_err(404) == DiscordErr.NotFound);
+    @assert(rest.map_http_status_err(413) == DiscordErr.PayloadTooLarge);
+    @assert(rest.map_http_status_err(429) == DiscordErr.RateLimited);
+    @assert(rest.map_http_status_err(500) == DiscordErr.HttpError);
+}

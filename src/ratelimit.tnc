@@ -1,7 +1,9 @@
 //! Discord REST rate-limit bucket tracker (`tinocord.ratelimit`).
 //!
-//! Tracks `X-RateLimit-*` headers and `429 Too Many Requests` retry delays
-//! per route key and globally so your bot stays within Discord limits.
+//! Tracks `X-RateLimit-*` headers (`Bucket`, `Limit`, `Remaining`, `Reset-After`,
+//! `Global`, `Scope`), major-parameter bucket routing (`channel_id`, `guild_id`,
+//! `webhook_id`), `shared` scope isolation, and the 50 req/s global sliding window
+//! (with automatic exemption for interaction/webhook-token endpoints).
 
 import std.mem : Arena, kb;
 import std.collections.string : String;
@@ -10,6 +12,41 @@ import std.json.parser as jp;
 import std.json.value as jv;
 import std.string as s;
 import .rest : HttpResponse;
+
+/// Discord global REST rate limit: 50 requests per second across non-interaction routes.
+pub const GLOBAL_RATE_LIMIT_PER_SEC: usize = 50;
+pub const GLOBAL_WINDOW_MS: u64 = 1000;
+
+/// Scope reported by Discord's `X-RateLimit-Scope` header.
+pub enum RateLimitScope : u8 {
+    Unknown = 0,
+    User = 1,
+    Global = 2,
+    Shared = 3,
+}
+
+pub proc parse_rate_limit_scope(header: str): RateLimitScope {
+    let trimmed: str = s.trim(header);
+    if s.eq_ignore_ascii_case(trimmed, "user") {
+        return RateLimitScope.User;
+    }
+    if s.eq_ignore_ascii_case(trimmed, "global") {
+        return RateLimitScope.Global;
+    }
+    if s.eq_ignore_ascii_case(trimmed, "shared") {
+        return RateLimitScope.Shared;
+    }
+    return RateLimitScope.Unknown;
+}
+
+pub proc (sc: RateLimitScope) to_str(): str {
+    switch sc {
+        .User => return "user";
+        .Global => return "global";
+        .Shared => return "shared";
+        else => return "unknown";
+    }
+}
 
 /// Parsed rate-limit metadata from a single Discord HTTP response.
 pub struct RateLimitInfo {
@@ -20,6 +57,7 @@ pub struct RateLimitInfo {
     pub retry_after_ms: u64;
     pub is_global: bool;
     pub has_headers: bool;
+    pub scope: RateLimitScope;
 }
 
 pub proc (info: &mut RateLimitInfo) deinit(): void {
@@ -104,6 +142,25 @@ pub proc parse_retry_after_from_json(body: str): u64 {
     return 0;
 }
 
+proc parse_global_from_json(body: str): bool {
+    if body.len == 0 {
+        return false;
+    }
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, body) catch {
+        return false;
+    };
+    if !root.is_object() {
+        return false;
+    }
+    let g_opt = root.get_bool("global");
+    if g_opt.is_some() {
+        return g_opt.unwrap();
+    }
+    return false;
+}
+
 proc parse_i64_or_default(text: str, def_val: i64): i64 {
     if text.len == 0 {
         return def_val;
@@ -120,10 +177,11 @@ pub proc parse_rate_limit(resp: &HttpResponse): RateLimitInfo {
     let rem_s: str = resp.&.get_header("X-RateLimit-Remaining");
     let reset_after_s: str = resp.&.get_header("X-RateLimit-Reset-After");
     let global_s: str = resp.&.get_header("X-RateLimit-Global");
+    let scope_s: str = resp.&.get_header("X-RateLimit-Scope");
     let retry_after_s: str = resp.&.get_header("Retry-After");
 
     mut has_hdrs: bool = false;
-    if bucket_s.len > 0 or limit_s.len > 0 or rem_s.len > 0 or reset_after_s.len > 0 {
+    if bucket_s.len > 0 or limit_s.len > 0 or rem_s.len > 0 or reset_after_s.len > 0 or scope_s.len > 0 {
         has_hdrs = true;
     }
 
@@ -136,7 +194,20 @@ pub proc parse_rate_limit(resp: &HttpResponse): RateLimitInfo {
         retry_ms = parse_retry_after_from_json(resp.&.body.as_str());
     }
 
-    let is_glob: bool = s.eq_ignore_ascii_case(global_s, "true");
+    mut scope: RateLimitScope = parse_rate_limit_scope(scope_s);
+    mut is_glob: bool = s.eq_ignore_ascii_case(global_s, "true");
+    if !is_glob and resp.&.status == 429 and scope != RateLimitScope.Shared {
+        if parse_global_from_json(resp.&.body.as_str()) {
+            is_glob = true;
+        }
+    }
+    if scope == RateLimitScope.Global {
+        is_glob = true;
+    } else if is_glob and scope == RateLimitScope.Unknown {
+        scope = RateLimitScope.Global;
+    } else if scope == RateLimitScope.Shared {
+        is_glob = false;
+    }
 
     return RateLimitInfo {
         .bucket = String.from_str(bucket_s),
@@ -146,6 +217,7 @@ pub proc parse_rate_limit(resp: &HttpResponse): RateLimitInfo {
         .retry_after_ms = retry_ms,
         .is_global = is_glob,
         .has_headers = has_hdrs,
+        .scope = scope,
     };
 }
 
@@ -163,22 +235,227 @@ pub proc retry_delay_ms(status: u16, info: &RateLimitInfo): u64 {
     return 1000;
 }
 
+// === Route Normalization & Major-Parameter Extraction ===
+
+/// Strips query string (`?...`) and optional `/api/vN` prefix from a REST path.
+pub proc strip_api_prefix(path: str): str {
+    mut end: usize = path.len;
+    let q_opt = s.index_of_byte(path, 63); // '?'
+    if q_opt.is_some() {
+        end = q_opt.unwrap();
+    }
+    mut p: str = path[0..end];
+    if s.starts_with(p, "/api/v") {
+        // Skip `/api/v` + digits until next `/`
+        mut i: usize = 6;
+        while i < p.len and p[i] >= 48 and p[i] <= 57 {
+            i = i + 1;
+        }
+        if i < p.len and p[i] == 47 {
+            p = p[i..p.len];
+        }
+    }
+    return p;
+}
+
+proc is_all_digits(seg: str): bool {
+    if seg.len == 0 {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < seg.len {
+        let ch: u8 = seg[i];
+        if ch < 48 or ch > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Returns `true` if `path` is an interaction callback or webhook-token route
+/// exempt from Discord's 50 req/s global REST rate limit.
+pub proc is_interaction_route(path: str): bool {
+    let clean: str = strip_api_prefix(path);
+    if s.starts_with(clean, "/interactions/") {
+        return true;
+    }
+    if s.starts_with(clean, "/webhooks/") {
+        // `/webhooks/{id}/{token}...` has at least 3 non-empty segments.
+        // `/webhooks/{id}` (2 segments) is a management route and is NOT exempt.
+        mut seg_count: usize = 0;
+        mut i: usize = 0;
+        while i < clean.len {
+            while i < clean.len and clean[i] == 47 {
+                i = i + 1;
+            }
+            if i < clean.len {
+                seg_count = seg_count + 1;
+                while i < clean.len and clean[i] != 47 {
+                    i = i + 1;
+                }
+            }
+        }
+        if seg_count >= 3 {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Extracts Discord's major parameter (`channel_id`, `guild_id`, or `webhook_id[:token]`)
+/// from a REST path. Returns `"global"` if the route has no major parameter.
+pub proc extract_major_param(path: str): String {
+    let clean: str = strip_api_prefix(path);
+    mut i: usize = 0;
+    mut prev: str = "";
+    mut prev2: str = "";
+    mut webhook_id: str = "";
+
+    while i < clean.len {
+        while i < clean.len and clean[i] == 47 {
+            i = i + 1;
+        }
+        let start: usize = i;
+        while i < clean.len and clean[i] != 47 {
+            i = i + 1;
+        }
+        if i > start {
+            let seg: str = clean[start..i];
+            if s.eq(prev, "channels") {
+                mut out: String = String.from_str("channel:");
+                out.push_str(seg);
+                return out;
+            }
+            if s.eq(prev, "guilds") {
+                mut out: String = String.from_str("guild:");
+                out.push_str(seg);
+                return out;
+            }
+            if s.eq(prev, "webhooks") {
+                webhook_id = seg;
+            } else if s.eq(prev2, "webhooks") and webhook_id.len > 0 {
+                mut out: String = String.from_str("webhook:");
+                out.push_str(webhook_id);
+                out.push_byte(58); // ':'
+                out.push_str(seg);
+                return out;
+            }
+            prev2 = prev;
+            prev = seg;
+        }
+    }
+
+    if webhook_id.len > 0 {
+        mut out: String = String.from_str("webhook:");
+        out.push_str(webhook_id);
+        return out;
+    }
+    return String.from_str("global");
+}
+
+/// Normalizes a method + path into a route template suitable for `X-RateLimit-Bucket`
+/// hash lookup (e.g. `POST /channels/{channel_id}/messages`,
+/// `DELETE /channels/{channel_id}/messages/{id}`).
+pub proc normalize_route_template(method: str, path: str): String {
+    let clean: str = strip_api_prefix(path);
+    mut out: String = String.from_str(method);
+    out.push_byte(32); // ' '
+    mut i: usize = 0;
+    mut prev: str = "";
+    mut prev2: str = "";
+    mut wrote_any: bool = false;
+
+    while i < clean.len {
+        while i < clean.len and clean[i] == 47 {
+            i = i + 1;
+        }
+        let start: usize = i;
+        while i < clean.len and clean[i] != 47 {
+            i = i + 1;
+        }
+        if i > start {
+            let seg: str = clean[start..i];
+            out.push_byte(47); // '/'
+            wrote_any = true;
+
+            if s.eq(prev, "channels") {
+                out.push_str("{channel_id}");
+            } else if s.eq(prev, "guilds") {
+                out.push_str("{guild_id}");
+            } else if s.eq(prev, "webhooks") {
+                out.push_str("{webhook_id}");
+            } else if s.eq(prev2, "webhooks") {
+                out.push_str("{webhook_token}");
+            } else if s.eq(prev, "interactions") {
+                out.push_str("{interaction_id}");
+            } else if s.eq(prev2, "interactions") {
+                out.push_str("{interaction_token}");
+            } else if s.eq(prev, "reactions") and !s.eq(seg, "@me") {
+                out.push_str("{emoji}");
+            } else if is_all_digits(seg) {
+                out.push_str("{id}");
+            } else {
+                out.push_str(seg);
+            }
+
+            prev2 = prev;
+            prev = seg;
+        }
+    }
+
+    if !wrote_any {
+        out.push_byte(47);
+    }
+    return out;
+}
+
+/// Builds a fallback route key combining normalized template and major parameter:
+/// `<template>|<major_param>`.
+pub proc route_key_for(method: str, path: str): String {
+    mut out: String = normalize_route_template(method, path);
+    mut major: String = extract_major_param(path);
+    defer major.deinit();
+    out.push_byte(124); // '|'
+    out.push_str(major.as_str());
+    return out;
+}
+
+// === Rate Limiter State ===
+
 struct BucketEntry {
     key: String;
     remaining: i64;
+    limit: i64;
     reset_at_ms: u64;
 }
 
-/// Tracks global and per-route Discord rate-limit windows.
+struct RouteHashEntry {
+    template_key: String;
+    bucket_hash: String;
+}
+
+/// Tracks global 50 req/s window, global 429 cooldowns, `X-RateLimit-Bucket`
+/// route-to-hash mappings, and per-bucket major-parameter windows.
 pub struct RateLimiter {
     entries: Vec(BucketEntry);
+    route_hashes: Vec(RouteHashEntry);
+    global_timestamps: [50]u64;
+    global_ts_head: usize;
+    global_ts_count: usize;
     pub global_reset_at_ms: u64;
+    pub shared_429_count: u64;
 }
 
 pub proc RateLimiter.init(): RateLimiter {
     return RateLimiter {
         .entries = Vec(BucketEntry).init(),
+        .route_hashes = Vec(RouteHashEntry).init(),
+        .global_timestamps = [0; 50],
+        .global_ts_head = 0,
+        .global_ts_count = 0,
         .global_reset_at_ms = 0,
+        .shared_429_count = 0,
     };
 }
 
@@ -190,12 +467,21 @@ pub proc (rl: &mut RateLimiter) deinit(): void {
         i = i + 1;
     }
     rl.&.entries.deinit();
+
+    mut j: usize = 0;
+    while j < rl.&.route_hashes.len() {
+        let hsl = rl.&.route_hashes.as_mut_slice();
+        hsl[j].template_key.deinit();
+        hsl[j].bucket_hash.deinit();
+        j = j + 1;
+    }
+    rl.&.route_hashes.deinit();
 }
 
-proc find_bucket_idx(rl: &RateLimiter, route_key: str): isize {
+proc find_bucket_idx(rl: &RateLimiter, key: str): isize {
     mut i: usize = 0;
     while i < rl.&.entries.len() {
-        if s.eq(rl.&.entries.at(i).key.as_str(), route_key) {
+        if s.eq(rl.&.entries.at(i).key.as_str(), key) {
             return @cast(isize, i);
         }
         i = i + 1;
@@ -203,11 +489,82 @@ proc find_bucket_idx(rl: &RateLimiter, route_key: str): isize {
     return -1;
 }
 
+proc find_route_hash_idx(rl: &RateLimiter, template_key: str): isize {
+    mut i: usize = 0;
+    while i < rl.&.route_hashes.len() {
+        if s.eq(rl.&.route_hashes.at(i).template_key.as_str(), template_key) {
+            return @cast(isize, i);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Returns a copy of the learned `X-RateLimit-Bucket` hash for `(method, path)`, or empty `String` if unknown.
+pub proc (rl: &RateLimiter) mapped_bucket_hash(method: str, path: str): String {
+    mut tmpl: String = normalize_route_template(method, path);
+    defer tmpl.deinit();
+    let idx: isize = find_route_hash_idx(rl, tmpl.as_str());
+    if idx < 0 {
+        return String.init();
+    }
+    return String.from_str(rl.&.route_hashes.at(@cast(usize, idx)).bucket_hash.as_str());
+}
+
+/// Computes the active bucket key for `(method, path)`:
+/// `<bucket_hash>:<major_param>` when a bucket hash has been learned,
+/// otherwise `<normalized_template>|<major_param>`.
+pub proc (rl: &RateLimiter) bucket_key_for_request(method: str, path: str): String {
+    mut hash: String = rl.&.mapped_bucket_hash(method, path);
+    if hash.len() > 0 {
+        mut major: String = extract_major_param(path);
+        defer major.deinit();
+        hash.push_byte(58); // ':'
+        hash.push_str(major.as_str());
+        return hash;
+    }
+    hash.deinit();
+    return route_key_for(method, path);
+}
+
+/// Returns milliseconds to wait for the 50 req / 1000 ms global sliding window.
+pub proc (rl: &RateLimiter) global_window_wait_ms(now_ms: u64): u64 {
+    if rl.&.global_ts_count < GLOBAL_RATE_LIMIT_PER_SEC {
+        return 0;
+    }
+    let oldest: u64 = rl.&.global_timestamps[rl.&.global_ts_head];
+    let expires_at: u64 = oldest + GLOBAL_WINDOW_MS;
+    if expires_at > now_ms {
+        return expires_at - now_ms;
+    }
+    return 0;
+}
+
+/// Records an outgoing request timestamp in the 50 req/s global sliding window
+/// unless `path` is an interaction/webhook-token route (which is exempt).
+pub proc (rl: &mut RateLimiter) on_send(path: str, now_ms: u64): void {
+    if is_interaction_route(path) {
+        return;
+    }
+    if rl.&.global_ts_count < GLOBAL_RATE_LIMIT_PER_SEC {
+        let slot: usize = (rl.&.global_ts_head + rl.&.global_ts_count) % GLOBAL_RATE_LIMIT_PER_SEC;
+        rl.&.global_timestamps[slot] = now_ms;
+        rl.&.global_ts_count = rl.&.global_ts_count + 1;
+    } else {
+        rl.&.global_timestamps[rl.&.global_ts_head] = now_ms;
+        rl.&.global_ts_head = (rl.&.global_ts_head + 1) % GLOBAL_RATE_LIMIT_PER_SEC;
+    }
+}
+
 /// Returns the number of milliseconds to wait before sending a request on `route_key`.
 pub proc (rl: &RateLimiter) wait_ms_for(route_key: str, now_ms: u64): u64 {
     mut wait: u64 = 0;
     if rl.&.global_reset_at_ms > now_ms {
         wait = rl.&.global_reset_at_ms - now_ms;
+    }
+    let win_wait: u64 = rl.&.global_window_wait_ms(now_ms);
+    if win_wait > wait {
+        wait = win_wait;
     }
     let idx: isize = find_bucket_idx(rl, route_key);
     if idx >= 0 {
@@ -222,8 +579,76 @@ pub proc (rl: &RateLimiter) wait_ms_for(route_key: str, now_ms: u64): u64 {
     return wait;
 }
 
-/// Records rate-limit state from a completed Discord response at `now_ms`.
+/// Returns the number of milliseconds to wait before sending `(method, path)` at `now_ms`.
+/// Interaction/webhook-token routes bypass the global 50 req/s window and global cooldown.
+pub proc (rl: &RateLimiter) wait_ms_for_request(method: str, path: str, now_ms: u64): u64 {
+    mut wait: u64 = 0;
+    if !is_interaction_route(path) {
+        if rl.&.global_reset_at_ms > now_ms {
+            wait = rl.&.global_reset_at_ms - now_ms;
+        }
+        let win_wait: u64 = rl.&.global_window_wait_ms(now_ms);
+        if win_wait > wait {
+            wait = win_wait;
+        }
+    }
+
+    mut bkey: String = rl.&.bucket_key_for_request(method, path);
+    defer bkey.deinit();
+    let idx: isize = find_bucket_idx(rl, bkey.as_str());
+    if idx >= 0 {
+        let entry: BucketEntry = rl.&.entries.at(@cast(usize, idx));
+        if entry.remaining == 0 and entry.reset_at_ms > now_ms {
+            let route_wait: u64 = entry.reset_at_ms - now_ms;
+            if route_wait > wait {
+                wait = route_wait;
+            }
+        }
+    }
+    return wait;
+}
+
+proc upsert_bucket(rl: &mut RateLimiter, key: str, rem: i64, lim: i64, reset_at: u64): void {
+    let idx: isize = find_bucket_idx(rl, key);
+    if idx >= 0 {
+        let sl = rl.&.entries.as_mut_slice();
+        sl[@cast(usize, idx)].remaining = rem;
+        sl[@cast(usize, idx)].limit = lim;
+        sl[@cast(usize, idx)].reset_at_ms = reset_at;
+    } else {
+        rl.&.entries.push(BucketEntry {
+                .key = String.from_str(key),
+                .remaining = rem,
+                .limit = lim,
+                .reset_at_ms = reset_at,
+        });
+    }
+}
+
+proc upsert_route_hash(rl: &mut RateLimiter, template_key: str, bucket_hash: str): void {
+    let idx: isize = find_route_hash_idx(rl, template_key);
+    if idx >= 0 {
+        let sl = rl.&.route_hashes.as_mut_slice();
+        if !s.eq(sl[@cast(usize, idx)].bucket_hash.as_str(), bucket_hash) {
+            sl[@cast(usize, idx)].bucket_hash.deinit();
+            sl[@cast(usize, idx)].bucket_hash = String.from_str(bucket_hash);
+        }
+    } else {
+        rl.&.route_hashes.push(RouteHashEntry {
+                .template_key = String.from_str(template_key),
+                .bucket_hash = String.from_str(bucket_hash),
+        });
+    }
+}
+
+/// Records rate-limit state from a completed Discord response at `now_ms` using an explicit `route_key`.
 pub proc (rl: &mut RateLimiter) record(route_key: str, info: &RateLimitInfo, status: u16, now_ms: u64): void {
+    // Shared-scope 429s are per-resource and must not poison global or bucket state.
+    if status == 429 and info.&.scope == RateLimitScope.Shared {
+        rl.&.shared_429_count = rl.&.shared_429_count + 1;
+        return;
+    }
+
     if status == 429 and info.&.is_global {
         let delay: u64 = retry_delay_ms(status, info);
         let until: u64 = now_ms + delay;
@@ -249,16 +674,50 @@ pub proc (rl: &mut RateLimiter) record(route_key: str, info: &RateLimitInfo, sta
         rem = 0;
     }
 
-    let idx: isize = find_bucket_idx(rl, route_key);
-    if idx >= 0 {
-        let sl = rl.&.entries.as_mut_slice();
-        sl[@cast(usize, idx)].remaining = rem;
-        sl[@cast(usize, idx)].reset_at_ms = reset_at;
-    } else {
-        rl.&.entries.push(BucketEntry {
-            .key = String.from_str(route_key),
-            .remaining = rem,
-            .reset_at_ms = reset_at,
-        });
+    upsert_bucket(rl, route_key, rem, info.&.limit, reset_at);
+}
+
+/// Records rate-limit state from a completed Discord response for `(method, path)`.
+/// Learns the `X-RateLimit-Bucket` hash for the normalized route template and stores
+/// the bucket window keyed by `<bucket_hash>:<major_param>`.
+pub proc (rl: &mut RateLimiter) record_request(method: str, path: str, info: &RateLimitInfo, status: u16, now_ms: u64): void {
+    if status == 429 and info.&.scope == RateLimitScope.Shared {
+        rl.&.shared_429_count = rl.&.shared_429_count + 1;
+        return;
     }
+
+    if status == 429 and info.&.is_global {
+        let delay: u64 = retry_delay_ms(status, info);
+        let until: u64 = now_ms + delay;
+        if until > rl.&.global_reset_at_ms {
+            rl.&.global_reset_at_ms = until;
+        }
+    }
+
+    if info.&.bucket.len() > 0 {
+        mut tmpl: String = normalize_route_template(method, path);
+        defer tmpl.deinit();
+        upsert_route_hash(rl, tmpl.as_str(), info.&.bucket.as_str());
+    }
+
+    if !info.&.has_headers and status != 429 {
+        return;
+    }
+
+    mut reset_ms: u64 = info.&.reset_after_ms;
+    if status == 429 {
+        let d: u64 = retry_delay_ms(status, info);
+        if d > reset_ms {
+            reset_ms = d;
+        }
+    }
+    let reset_at: u64 = now_ms + reset_ms;
+    mut rem: i64 = info.&.remaining;
+    if status == 429 {
+        rem = 0;
+    }
+
+    mut bkey: String = rl.&.bucket_key_for_request(method, path);
+    defer bkey.deinit();
+    upsert_bucket(rl, bkey.as_str(), rem, info.&.limit, reset_at);
 }
