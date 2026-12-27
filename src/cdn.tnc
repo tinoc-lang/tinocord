@@ -1,0 +1,235 @@
+//! Discord CDN asset URL builders (`tinocord.cdn`).
+//!
+//! Builds canonical `https://cdn.discordapp.com/...` URLs for user/member avatars,
+//! banners, guild icons/splashes, custom emojis, role icons, stickers, avatar
+//! decorations, scheduled event covers, and soundboard sounds.
+
+import std.collections.string : String;
+import std.string as s;
+
+/// Canonical Discord CDN base URL.
+pub const CDN_BASE_URL: str = "https://cdn.discordapp.com";
+
+/// Discord CDN image output format.
+pub enum ImageFormat : u8 {
+    Auto = 0,
+    Png = 1,
+    Jpg = 2,
+    Webp = 3,
+    Gif = 4,
+    Lottie = 5,
+}
+
+/// Returns the file extension (without leading dot) for a concrete `ImageFormat`.
+pub proc (fmt: ImageFormat) ext(): str {
+    switch fmt {
+        .Png => return "png";
+        .Jpg => return "jpg";
+        .Webp => return "webp";
+        .Gif => return "gif";
+        .Lottie => return "json";
+        else => return "png";
+    }
+}
+
+/// Returns `true` if a Discord asset hash represents an animated (`a_...`) asset.
+pub proc is_animated_hash(hash: str): bool {
+    return s.starts_with(hash, "a_");
+}
+
+/// Resolves `ImageFormat.Auto` to `"gif"` for animated hashes and `"png"` otherwise.
+pub proc resolve_format(hash: str, fmt: ImageFormat): str {
+    if fmt == ImageFormat.Auto {
+        if is_animated_hash(hash) {
+            return "gif";
+        }
+        return "png";
+    }
+    return fmt.ext();
+}
+
+/// Returns `true` if `size` is a valid Discord CDN image size (power of 2 in `16..4096`).
+pub proc is_valid_cdn_size(size: u32): bool {
+    if size < 16 or size > 4096 {
+        return false;
+    }
+    return (size & (size - 1)) == 0;
+}
+
+proc append_size_query(out: &mut String, size: u32): void {
+    if is_valid_cdn_size(size) {
+        out.&.push_str("?size=");
+        out.&.push_u64(@cast(u64, size));
+    }
+}
+
+/// `https://cdn.discordapp.com/emojis/{emoji_id}.{ext}[?size=N]`
+pub proc custom_emoji_url(emoji_id: str, animated: bool, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/emojis/");
+    out.push_str(emoji_id);
+    out.push_byte(46); // '.'
+    if fmt == ImageFormat.Auto {
+        if animated {
+            out.push_str("gif");
+        } else {
+            out.push_str("png");
+        }
+    } else {
+        out.push_str(fmt.ext());
+    }
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// `https://cdn.discordapp.com/icons/{guild_id}/{icon_hash}.{ext}[?size=N]`
+pub proc guild_icon_url(guild_id: str, icon_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/icons/");
+    out.push_str(guild_id);
+    out.push_byte(47);
+    out.push_str(icon_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(icon_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// `https://cdn.discordapp.com/splashes/{guild_id}/{splash_hash}.{ext}[?size=N]`
+pub proc guild_splash_url(guild_id: str, splash_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/splashes/");
+    out.push_str(guild_id);
+    out.push_byte(47);
+    out.push_str(splash_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(splash_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// `https://cdn.discordapp.com/banners/{guild_id}/{banner_hash}.{ext}[?size=N]`
+pub proc guild_banner_url(guild_id: str, banner_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/banners/");
+    out.push_str(guild_id);
+    out.push_byte(47);
+    out.push_str(banner_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(banner_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// `https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.{ext}[?size=N]`
+pub proc user_avatar_url(user_id: str, avatar_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/avatars/");
+    out.push_str(user_id);
+    out.push_byte(47);
+    out.push_str(avatar_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(avatar_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// Default avatar URL for modern (Pomelo / `discriminator == "0"`) users:
+/// `https://cdn.discordapp.com/embed/avatars/{(user_id >> 22) % 6}.png`
+pub proc default_user_avatar_url(user_id: u64): String {
+    let idx: u64 = (user_id >> 22) % 6;
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/embed/avatars/");
+    out.push_u64(idx);
+    out.push_str(".png");
+    return out;
+}
+
+/// Default avatar URL for legacy discriminator users:
+/// `https://cdn.discordapp.com/embed/avatars/{discriminator % 5}.png`
+pub proc default_legacy_avatar_url(discriminator: u32): String {
+    let idx: u64 = @cast(u64, discriminator % 5);
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/embed/avatars/");
+    out.push_u64(idx);
+    out.push_str(".png");
+    return out;
+}
+
+/// `https://cdn.discordapp.com/banners/{user_id}/{banner_hash}.{ext}[?size=N]`
+pub proc user_banner_url(user_id: str, banner_hash: str, fmt: ImageFormat, size: u32): String {
+    return guild_banner_url(user_id, banner_hash, fmt, size);
+}
+
+/// `https://cdn.discordapp.com/guilds/{guild_id}/users/{user_id}/avatars/{avatar_hash}.{ext}[?size=N]`
+pub proc guild_member_avatar_url(guild_id: str, user_id: str, avatar_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/guilds/");
+    out.push_str(guild_id);
+    out.push_str("/users/");
+    out.push_str(user_id);
+    out.push_str("/avatars/");
+    out.push_str(avatar_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(avatar_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// `https://cdn.discordapp.com/avatar-decoration-presets/{asset}.png`
+pub proc avatar_decoration_url(asset: str): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/avatar-decoration-presets/");
+    out.push_str(asset);
+    out.push_str(".png");
+    return out;
+}
+
+/// `https://cdn.discordapp.com/role-icons/{role_id}/{icon_hash}.{ext}[?size=N]`
+pub proc role_icon_url(role_id: str, icon_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/role-icons/");
+    out.push_str(role_id);
+    out.push_byte(47);
+    out.push_str(icon_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(icon_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// Sticker CDN URL by Discord `format_type` (1=PNG, 2=APNG->.png, 3=Lottie->.json, 4=GIF->.gif).
+pub proc sticker_url(sticker_id: str, format_type: u8): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/stickers/");
+    out.push_str(sticker_id);
+    if format_type == 3 {
+        out.push_str(".json");
+    } else if format_type == 4 {
+        out.push_str(".gif");
+    } else {
+        out.push_str(".png");
+    }
+    return out;
+}
+
+/// `https://cdn.discordapp.com/guild-events/{event_id}/{cover_hash}.{ext}[?size=N]`
+pub proc scheduled_event_cover_url(event_id: str, cover_hash: str, fmt: ImageFormat, size: u32): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/guild-events/");
+    out.push_str(event_id);
+    out.push_byte(47);
+    out.push_str(cover_hash);
+    out.push_byte(46);
+    out.push_str(resolve_format(cover_hash, fmt));
+    append_size_query(&mut out, size);
+    return out;
+}
+
+/// `https://cdn.discordapp.com/soundboard-sounds/{sound_id}`
+pub proc soundboard_sound_url(sound_id: str): String {
+    mut out: String = String.from_str(CDN_BASE_URL);
+    out.push_str("/soundboard-sounds/");
+    out.push_str(sound_id);
+    return out;
+}

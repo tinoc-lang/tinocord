@@ -1,5 +1,5 @@
 //! tinocord — Discord API v10 and Bot library for Tinoc.
-//! Version: 0.2.0-dev (Phase 2/20).
+//! Version: 0.2.0-dev (Phase 3/20).
 
 pub import .error : DiscordErr;
 pub import .snowflake : Snowflake, DISCORD_EPOCH_MS;
@@ -11,6 +11,8 @@ pub import .config : DiscordConfig, VERSION, API_VERSION, API_HOST, API_BASE_PAT
 pub import .tls : TlsStream, openssl_self_test;
 pub import .rest : MAX_AUDIT_LOG_REASON_LEN, HttpResponse, RequestOptions, RestClient, map_http_status_err, utf8_char_count, encode_audit_log_reason, find_header, build_request, build_request_with_options, parse_status_code, decode_chunked, parse_response;
 pub import .ratelimit : GLOBAL_RATE_LIMIT_PER_SEC, GLOBAL_WINDOW_MS, RateLimitScope, RateLimitInfo, RateLimiter, parse_rate_limit_scope, parse_seconds_to_ms, parse_retry_after_from_json, parse_rate_limit, retry_delay_ms, strip_api_prefix, is_interaction_route, extract_major_param, normalize_route_template, route_key_for;
+pub import .multipart : MAX_FILE_SIZE_DEFAULT, MAX_FILE_SIZE_TIER2, MAX_FILE_SIZE_TIER3, MAX_ATTACHMENTS_PER_MESSAGE, DEFAULT_MULTIPART_BOUNDARY, AttachmentMeta, MultipartForm, guess_content_type, sanitize_filename, effective_filename, attachment_uri, write_attachments_field, build_message_with_attachments_json, send_multipart;
+pub import .cdn : CDN_BASE_URL, ImageFormat, is_animated_hash, resolve_format, is_valid_cdn_size, custom_emoji_url, guild_icon_url, guild_splash_url, guild_banner_url, user_avatar_url, default_user_avatar_url, default_legacy_avatar_url, user_banner_url, guild_member_avatar_url, avatar_decoration_url, role_icon_url, sticker_url, scheduled_event_cover_url, soundboard_sound_url;
 pub import .endpoints : BotUser, GatewayBotInfo, SentMessage, path_me, path_gateway_bot, path_channel_messages, path_channel_message, path_add_reaction, build_message_body, parse_bot_user, parse_gateway_bot, parse_sent_message, get_current_user, get_gateway_bot, send_message, edit_message, delete_message, add_reaction;
 pub import .ws : WS_MAGIC, OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, WsFrame, WsClient, compute_accept_key, generate_sec_key, build_upgrade_request, verify_handshake_response, encode_client_frame, decode_frame_from_bytes, parse_close_code, parse_close_reason;
 pub import .gateway_proto : GW_DISPATCH, GW_HEARTBEAT, GW_IDENTIFY, GW_PRESENCE_UPDATE, GW_VOICE_STATE_UPDATE, GW_RESUME, GW_RECONNECT, GW_REQUEST_GUILD_MEMBERS, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK, GatewayPacket, build_heartbeat, build_identify, build_resume, parse_packet, is_fatal_close_code, close_code_description;

@@ -1,0 +1,172 @@
+//! Phase 3 (v0.2.0) built-in `#test` suite for tinocord:
+//! Multipart File Uploads (`src/multipart.tnc`, 20 MiB guard, `SPOILER_`, `attachment://`)
+//! and Discord CDN URL builders (`src/cdn.tnc`).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.multipart as mp;
+import ..src.multipart : MultipartForm, AttachmentMeta, MAX_FILE_SIZE_DEFAULT, MAX_ATTACHMENTS_PER_MESSAGE;
+import ..src.cdn as cdn;
+import ..src.cdn : ImageFormat;
+
+proc file_str_fails(f: &mut MultipartForm, name: str, data: str): bool {
+    let _ = f.&.add_file_str(name, "", data, false) catch {
+        return true;
+    };
+    return false;
+}
+
+#test "v2 phase3: MIME detection, filename sanitization, SPOILER_ prefix, and attachment:// URI"
+proc test_multipart_helpers(): void {
+    @assert(s.eq(mp.guess_content_type("chart.PNG"), "image/png"));
+    @assert(s.eq(mp.guess_content_type("clip.mp4"), "video/mp4"));
+    @assert(s.eq(mp.guess_content_type("doc.pdf"), "application/pdf"));
+    @assert(s.eq(mp.guess_content_type("notes.txt"), "text/plain; charset=utf-8"));
+    @assert(s.eq(mp.guess_content_type("blob.bin"), "application/octet-stream"));
+    @assert(s.eq(mp.guess_content_type("noext"), "application/octet-stream"));
+
+    mut eff1: String = mp.effective_filename("secret.png", true);
+    defer eff1.deinit();
+    @assert(s.eq(eff1.as_str(), "SPOILER_secret.png"));
+
+    // Must not double-prefix SPOILER_
+    mut eff2: String = mp.effective_filename("SPOILER_secret.png", true);
+    defer eff2.deinit();
+    @assert(s.eq(eff2.as_str(), "SPOILER_secret.png"));
+
+    // Header injection characters stripped
+    mut clean: String = mp.sanitize_filename("evil\"\r\nname.txt");
+    defer clean.deinit();
+    @assert(s.eq(clean.as_str(), "evilname.txt"));
+
+    mut uri: String = mp.attachment_uri("graph.png", true);
+    defer uri.deinit();
+    @assert(s.eq(uri.as_str(), "attachment://SPOILER_graph.png"));
+}
+
+#test "v2 phase3: MultipartForm builds payload_json + binary files[n] + attachments JSON"
+proc test_multipart_form_build(): void {
+    mut metas: [2]AttachmentMeta = [
+        AttachmentMeta {
+            .id = 0,
+            .filename = "hello.txt",
+            .description = "Greeting text",
+            .is_spoiler = false,
+    },
+        AttachmentMeta {
+            .id = 1,
+            .filename = "pic.png",
+            .description = "Hidden preview",
+            .is_spoiler = true,
+    },
+    ];
+
+    mut payload: String = mp.build_message_with_attachments_json("Here are the files", metas[0..2]);
+    defer payload.deinit();
+    @assert(s.contains(payload.as_str(), "\"content\":\"Here are the files\""));
+    @assert(s.contains(payload.as_str(), "\"filename\":\"hello.txt\""));
+    @assert(s.contains(payload.as_str(), "\"filename\":\"SPOILER_pic.png\""));
+    @assert(s.contains(payload.as_str(), "\"description\":\"Hidden preview\""));
+
+    mut form: MultipartForm = MultipartForm.with_boundary("testBnd123", MAX_FILE_SIZE_DEFAULT);
+    defer form.deinit();
+
+    form.add_payload_json(payload.as_str()) catch {
+        @assert(false);
+        return;
+    };
+
+    let idx0: usize = form.add_file_str("hello.txt", "", "Hi Tinoc!", false) catch {
+        @assert(false);
+        return;
+    };
+    @assert(idx0 == 0);
+
+    mut png_hdr: [4]u8 = [137, 80, 78, 71]; // \x89PNG
+    let idx1: usize = form.add_file_bytes("pic.png", "", png_hdr[0..4], true) catch {
+        @assert(false);
+        return;
+    };
+    @assert(idx1 == 1);
+    form.finish();
+    // Idempotent second finish call
+    form.finish();
+
+    mut ct: String = form.content_type_header();
+    defer ct.deinit();
+    @assert(s.eq(ct.as_str(), "multipart/form-data; boundary=testBnd123"));
+
+    let raw: str = form.body.as_str();
+    @assert(s.contains(raw, "--testBnd123\r\nContent-Disposition: form-data; name=\"payload_json\""));
+    @assert(s.contains(raw, "name=\"files[0]\"; filename=\"hello.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi Tinoc!\r\n"));
+    @assert(s.contains(raw, "name=\"files[1]\"; filename=\"SPOILER_pic.png\"\r\nContent-Type: image/png\r\n\r\n"));
+    @assert(s.ends_with(raw, "--testBnd123--\r\n"));
+}
+
+#test "v2 phase3: MultipartForm enforces per-file size limit and max 10 attachments"
+proc test_multipart_limits(): void {
+    @assert(MAX_FILE_SIZE_DEFAULT == 20971520);
+
+    // Small custom cap of 5 bytes
+    mut form: MultipartForm = MultipartForm.with_boundary("capBnd", 5);
+    defer form.deinit();
+
+    @assert(file_str_fails(&mut form, "big.txt", "123456"));
+    @assert(!file_str_fails(&mut form, "ok.txt", "12345"));
+    @assert(file_str_fails(&mut form, "", "a"));
+
+    // Max 10 attachments per message
+    mut form10: MultipartForm = MultipartForm.init();
+    defer form10.deinit();
+    mut i: usize = 0;
+    while i < MAX_ATTACHMENTS_PER_MESSAGE {
+        @assert(!file_str_fails(&mut form10, "f.txt", "x"));
+        i = i + 1;
+    }
+    @assert(file_str_fails(&mut form10, "f11.txt", "x"));
+}
+
+#test "v2 phase3: Discord CDN URL builders, animated auto-format, and size validation"
+proc test_cdn_urls(): void {
+    @assert(cdn.is_valid_cdn_size(16));
+    @assert(cdn.is_valid_cdn_size(512));
+    @assert(cdn.is_valid_cdn_size(4096));
+    @assert(!cdn.is_valid_cdn_size(0));
+    @assert(!cdn.is_valid_cdn_size(100));
+    @assert(!cdn.is_valid_cdn_size(8192));
+
+    mut u_static: String = cdn.user_avatar_url("12345", "abcdef", ImageFormat.Auto, 256);
+    defer u_static.deinit();
+    @assert(s.eq(u_static.as_str(), "https://cdn.discordapp.com/avatars/12345/abcdef.png?size=256"));
+
+    mut u_anim: String = cdn.user_avatar_url("12345", "a_abcdef", ImageFormat.Auto, 512);
+    defer u_anim.deinit();
+    @assert(s.eq(u_anim.as_str(), "https://cdn.discordapp.com/avatars/12345/a_abcdef.gif?size=512"));
+
+    // Explicit webp override on animated hash
+    mut u_webp: String = cdn.guild_icon_url("999", "a_icon", ImageFormat.Webp, 0);
+    defer u_webp.deinit();
+    @assert(s.eq(u_webp.as_str(), "https://cdn.discordapp.com/icons/999/a_icon.webp"));
+
+    // Pomelo default avatar: (user_id >> 22) % 6
+    let uid: u64 = @cast(u64, 5) << 22;
+    mut def_av: String = cdn.default_user_avatar_url(uid);
+    defer def_av.deinit();
+    @assert(s.eq(def_av.as_str(), "https://cdn.discordapp.com/embed/avatars/5.png"));
+
+    mut mem_av: String = cdn.guild_member_avatar_url("10", "20", "h1", ImageFormat.Png, 128);
+    defer mem_av.deinit();
+    @assert(s.eq(mem_av.as_str(), "https://cdn.discordapp.com/guilds/10/users/20/avatars/h1.png?size=128"));
+
+    mut emo: String = cdn.custom_emoji_url("777", true, ImageFormat.Auto, 64);
+    defer emo.deinit();
+    @assert(s.eq(emo.as_str(), "https://cdn.discordapp.com/emojis/777.gif?size=64"));
+
+    mut stk_lottie: String = cdn.sticker_url("888", 3);
+    defer stk_lottie.deinit();
+    @assert(s.eq(stk_lottie.as_str(), "https://cdn.discordapp.com/stickers/888.json"));
+
+    mut snd: String = cdn.soundboard_sound_url("555");
+    defer snd.deinit();
+    @assert(s.eq(snd.as_str(), "https://cdn.discordapp.com/soundboard-sounds/555"));
+}

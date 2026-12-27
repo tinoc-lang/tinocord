@@ -1,0 +1,333 @@
+//! Discord REST multipart/form-data file upload builder (`tinocord.multipart`).
+//!
+//! Supports `payload_json` + `files[n]` + `attachments` metadata, `SPOILER_`
+//! filename prefixing, `attachment://` embed URIs, MIME type detection, and
+//! Discord's 20 MiB default per-file size guard (updated Sep 2026).
+
+import std.collections.string : String;
+import std.json.writer as jw;
+import std.string as s;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse, RequestOptions;
+
+/// Default Discord per-file upload limit: 20 MiB (updated Sep 3, 2026).
+pub const MAX_FILE_SIZE_DEFAULT: usize = 20971520;
+/// Boost Level 2 per-file upload limit: 50 MiB.
+pub const MAX_FILE_SIZE_TIER2: usize = 52428800;
+/// Boost Level 3 per-file upload limit: 100 MiB.
+pub const MAX_FILE_SIZE_TIER3: usize = 104857600;
+/// Maximum number of attachments per Discord message.
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+/// Default multipart/form-data boundary string.
+pub const DEFAULT_MULTIPART_BOUNDARY: str = "----tinocordBoundary9a7f3c1e";
+
+/// Guesses a MIME content type from a filename extension.
+pub proc guess_content_type(filename: str): str {
+    let dot_opt = s.last_index_of_byte(filename, 46); // '.'
+    if dot_opt.is_none() {
+        return "application/octet-stream";
+    }
+    let ext: str = filename[dot_opt.unwrap()..filename.len];
+    if s.eq_ignore_ascii_case(ext, ".png") {
+        return "image/png";
+    }
+    if s.eq_ignore_ascii_case(ext, ".jpg") or s.eq_ignore_ascii_case(ext, ".jpeg") {
+        return "image/jpeg";
+    }
+    if s.eq_ignore_ascii_case(ext, ".gif") {
+        return "image/gif";
+    }
+    if s.eq_ignore_ascii_case(ext, ".webp") {
+        return "image/webp";
+    }
+    if s.eq_ignore_ascii_case(ext, ".svg") {
+        return "image/svg+xml";
+    }
+    if s.eq_ignore_ascii_case(ext, ".mp4") {
+        return "video/mp4";
+    }
+    if s.eq_ignore_ascii_case(ext, ".webm") {
+        return "video/webm";
+    }
+    if s.eq_ignore_ascii_case(ext, ".mp3") {
+        return "audio/mpeg";
+    }
+    if s.eq_ignore_ascii_case(ext, ".ogg") {
+        return "audio/ogg";
+    }
+    if s.eq_ignore_ascii_case(ext, ".wav") {
+        return "audio/wav";
+    }
+    if s.eq_ignore_ascii_case(ext, ".pdf") {
+        return "application/pdf";
+    }
+    if s.eq_ignore_ascii_case(ext, ".json") {
+        return "application/json";
+    }
+    if s.eq_ignore_ascii_case(ext, ".txt") or s.eq_ignore_ascii_case(ext, ".log") or s.eq_ignore_ascii_case(ext, ".tnc") {
+        return "text/plain; charset=utf-8";
+    }
+    if s.eq_ignore_ascii_case(ext, ".md") {
+        return "text/markdown; charset=utf-8";
+    }
+    if s.eq_ignore_ascii_case(ext, ".csv") {
+        return "text/csv; charset=utf-8";
+    }
+    if s.eq_ignore_ascii_case(ext, ".zip") {
+        return "application/zip";
+    }
+    return "application/octet-stream";
+}
+
+/// Strips CR, LF, and double-quote characters from a filename to prevent
+/// multipart header injection.
+pub proc sanitize_filename(filename: str): String {
+    mut out: String = String.with_capacity(filename.len);
+    mut i: usize = 0;
+    while i < filename.len {
+        let ch: u8 = filename[i];
+        if ch != 13 and ch != 10 and ch != 34 and ch != 92 {
+            out.push_byte(ch);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Returns the final attachment filename, prepending `SPOILER_` when `is_spoiler`
+/// is true and not already prefixed.
+pub proc effective_filename(filename: str, is_spoiler: bool): String {
+    mut clean: String = sanitize_filename(filename);
+    if is_spoiler and !s.starts_with(clean.as_str(), "SPOILER_") {
+        mut out: String = String.from_str("SPOILER_");
+        out.push_str(clean.as_str());
+        clean.deinit();
+        return out;
+    }
+    return clean;
+}
+
+/// Builds an `attachment://<filename>` URI for referencing uploaded files in embeds.
+pub proc attachment_uri(filename: str, is_spoiler: bool): String {
+    mut eff: String = effective_filename(filename, is_spoiler);
+    defer eff.deinit();
+    mut out: String = String.from_str("attachment://");
+    out.push_str(eff.as_str());
+    return out;
+}
+
+/// Metadata entry for Discord's `attachments` array inside `payload_json`.
+pub struct AttachmentMeta {
+    pub id: usize;
+    pub filename: str;
+    pub description: str;
+    pub is_spoiler: bool;
+}
+
+/// Writes the `"attachments": [...]` field into an open JSON object writer.
+pub proc write_attachments_field(w: &mut jw.JsonWriter, items: []AttachmentMeta): void {
+    w.&.key("attachments");
+    w.&.begin_array();
+    mut i: usize = 0;
+    while i < items.len {
+        let item: AttachmentMeta = items[i];
+        mut eff: String = effective_filename(item.filename, item.is_spoiler);
+        defer eff.deinit();
+        w.&.begin_object();
+        w.&.field_u64("id", @cast(u64, item.id));
+        w.&.field_str("filename", eff.as_str());
+        if item.description.len > 0 {
+            w.&.field_str("description", item.description);
+        }
+        w.&.end_object();
+        i = i + 1;
+    }
+    w.&.end_array();
+}
+
+/// Builds a `payload_json` message body containing optional `content` and `attachments`.
+pub proc build_message_with_attachments_json(content: str, items: []AttachmentMeta): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    if items.len > 0 {
+        write_attachments_field(&mut w, items);
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Incremental `multipart/form-data` body builder for Discord file uploads.
+pub struct MultipartForm {
+    pub boundary: String;
+    pub max_file_size: usize;
+    pub body: String;
+    pub file_count: usize;
+    pub finished: bool;
+}
+
+pub proc MultipartForm.init(): MultipartForm {
+    return MultipartForm {
+        .boundary = String.from_str(DEFAULT_MULTIPART_BOUNDARY),
+        .max_file_size = MAX_FILE_SIZE_DEFAULT,
+        .body = String.init(),
+        .file_count = 0,
+        .finished = false,
+    };
+}
+
+pub proc MultipartForm.with_boundary(boundary: str, max_file_size: usize): MultipartForm {
+    mut b: str = boundary;
+    if b.len == 0 {
+        b = DEFAULT_MULTIPART_BOUNDARY;
+    }
+    mut limit: usize = max_file_size;
+    if limit == 0 {
+        limit = MAX_FILE_SIZE_DEFAULT;
+    }
+    return MultipartForm {
+        .boundary = String.from_str(b),
+        .max_file_size = limit,
+        .body = String.init(),
+        .file_count = 0,
+        .finished = false,
+    };
+}
+
+pub proc (f: &mut MultipartForm) deinit(): void {
+    f.&.boundary.deinit();
+    f.&.body.deinit();
+}
+
+/// Returns the `Content-Type` header value (`multipart/form-data; boundary=...`).
+pub proc (f: &MultipartForm) content_type_header(): String {
+    mut out: String = String.from_str("multipart/form-data; boundary=");
+    out.push_str(f.&.boundary.as_str());
+    return out;
+}
+
+/// Appends a `payload_json` form part.
+pub proc (f: &mut MultipartForm) add_payload_json(json_body: str): DiscordErr!void {
+    if f.&.finished or json_body.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    f.&.body.push_str("--");
+    f.&.body.push_str(f.&.boundary.as_str());
+    f.&.body.push_str("\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n");
+    f.&.body.push_str(json_body);
+    f.&.body.push_str("\r\n");
+    return;
+}
+
+/// Appends a binary `files[n]` form part and returns its 0-based attachment index.
+pub proc (f: &mut MultipartForm) add_file_bytes(filename: str, content_type: str, data: []u8, is_spoiler: bool): DiscordErr!usize {
+    if f.&.finished {
+        return DiscordErr.InvalidArgument;
+    }
+    if f.&.file_count >= MAX_ATTACHMENTS_PER_MESSAGE {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if data.len > f.&.max_file_size {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut eff: String = effective_filename(filename, is_spoiler);
+    defer eff.deinit();
+    if eff.len() == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+
+    let idx: usize = f.&.file_count;
+    mut ct: str = content_type;
+    if ct.len == 0 {
+        ct = guess_content_type(eff.as_str());
+    }
+
+    f.&.body.push_str("--");
+    f.&.body.push_str(f.&.boundary.as_str());
+    f.&.body.push_str("\r\nContent-Disposition: form-data; name=\"files[");
+    f.&.body.push_u64(@cast(u64, idx));
+    f.&.body.push_str("]\"; filename=\"");
+    f.&.body.push_str(eff.as_str());
+    f.&.body.push_str("\"\r\nContent-Type: ");
+    f.&.body.push_str(ct);
+    f.&.body.push_str("\r\n\r\n");
+
+    mut i: usize = 0;
+    while i < data.len {
+        f.&.body.push_byte(data[i]);
+        i = i + 1;
+    }
+    f.&.body.push_str("\r\n");
+
+    f.&.file_count = idx + 1;
+    return idx;
+}
+
+/// Appends a text/string `files[n]` form part and returns its 0-based attachment index.
+pub proc (f: &mut MultipartForm) add_file_str(filename: str, content_type: str, content: str, is_spoiler: bool): DiscordErr!usize {
+    if f.&.finished {
+        return DiscordErr.InvalidArgument;
+    }
+    if f.&.file_count >= MAX_ATTACHMENTS_PER_MESSAGE {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if content.len > f.&.max_file_size {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut eff: String = effective_filename(filename, is_spoiler);
+    defer eff.deinit();
+    if eff.len() == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+
+    let idx: usize = f.&.file_count;
+    mut ct: str = content_type;
+    if ct.len == 0 {
+        ct = guess_content_type(eff.as_str());
+    }
+
+    f.&.body.push_str("--");
+    f.&.body.push_str(f.&.boundary.as_str());
+    f.&.body.push_str("\r\nContent-Disposition: form-data; name=\"files[");
+    f.&.body.push_u64(@cast(u64, idx));
+    f.&.body.push_str("]\"; filename=\"");
+    f.&.body.push_str(eff.as_str());
+    f.&.body.push_str("\"\r\nContent-Type: ");
+    f.&.body.push_str(ct);
+    f.&.body.push_str("\r\n\r\n");
+    f.&.body.push_str(content);
+    f.&.body.push_str("\r\n");
+
+    f.&.file_count = idx + 1;
+    return idx;
+}
+
+/// Writes the closing `--<boundary>--\r\n` trailer (idempotent).
+pub proc (f: &mut MultipartForm) finish(): void {
+    if f.&.finished {
+        return;
+    }
+    f.&.body.push_str("--");
+    f.&.body.push_str(f.&.boundary.as_str());
+    f.&.body.push_str("--\r\n");
+    f.&.finished = true;
+}
+
+/// Finalizes `form` and sends it via `RestClient` with optional `X-Audit-Log-Reason`.
+pub proc send_multipart(client: RestClient, method: str, path: str, form: &mut MultipartForm, audit_reason: str): DiscordErr!HttpResponse {
+    form.&.finish();
+    mut ct: String = form.&.content_type_header();
+    defer ct.deinit();
+    let opts: RequestOptions = RequestOptions {
+        .audit_reason = audit_reason,
+        .content_type = ct.as_str(),
+        .extra_headers = "",
+        .use_auth = true,
+    };
+    return client.request_with_options(method, path, form.&.body.as_str(), opts);
+}
