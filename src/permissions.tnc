@@ -1,0 +1,273 @@
+//! Discord API v10 64-bit Permissions bitfield and channel permission calculator (`tinocord.permissions`).
+//! Includes the Feb 2026 permission splits (CREATE_GUILD_EXPRESSIONS, CREATE_EVENTS, PIN_MESSAGES, BYPASS_SLOWMODE).
+
+import std.collections.string : String;
+import std.string as s;
+import .error : DiscordErr;
+import .snowflake : Snowflake;
+
+pub const PERM_CREATE_INSTANT_INVITE: u64 = 1 << 0;
+pub const PERM_KICK_MEMBERS: u64 = 1 << 1;
+pub const PERM_BAN_MEMBERS: u64 = 1 << 2;
+pub const PERM_ADMINISTRATOR: u64 = 1 << 3;
+pub const PERM_MANAGE_CHANNELS: u64 = 1 << 4;
+pub const PERM_MANAGE_GUILD: u64 = 1 << 5;
+pub const PERM_ADD_REACTIONS: u64 = 1 << 6;
+pub const PERM_VIEW_AUDIT_LOG: u64 = 1 << 7;
+pub const PERM_PRIORITY_SPEAKER: u64 = 1 << 8;
+pub const PERM_STREAM: u64 = 1 << 9;
+pub const PERM_VIEW_CHANNEL: u64 = 1 << 10;
+pub const PERM_SEND_MESSAGES: u64 = 1 << 11;
+pub const PERM_SEND_TTS_MESSAGES: u64 = 1 << 12;
+pub const PERM_MANAGE_MESSAGES: u64 = 1 << 13;
+pub const PERM_EMBED_LINKS: u64 = 1 << 14;
+pub const PERM_ATTACH_FILES: u64 = 1 << 15;
+pub const PERM_READ_MESSAGE_HISTORY: u64 = 1 << 16;
+pub const PERM_MENTION_EVERYONE: u64 = 1 << 17;
+pub const PERM_USE_EXTERNAL_EMOJIS: u64 = 1 << 18;
+pub const PERM_VIEW_GUILD_INSIGHTS: u64 = 1 << 19;
+pub const PERM_CONNECT: u64 = 1 << 20;
+pub const PERM_SPEAK: u64 = 1 << 21;
+pub const PERM_MUTE_MEMBERS: u64 = 1 << 22;
+pub const PERM_DEAFEN_MEMBERS: u64 = 1 << 23;
+pub const PERM_MOVE_MEMBERS: u64 = 1 << 24;
+pub const PERM_USE_VAD: u64 = 1 << 25;
+pub const PERM_CHANGE_NICKNAME: u64 = 1 << 26;
+pub const PERM_MANAGE_NICKNAMES: u64 = 1 << 27;
+pub const PERM_MANAGE_ROLES: u64 = 1 << 28;
+pub const PERM_MANAGE_WEBHOOKS: u64 = 1 << 29;
+pub const PERM_MANAGE_GUILD_EXPRESSIONS: u64 = 1 << 30;
+pub const PERM_USE_APPLICATION_COMMANDS: u64 = 1 << 31;
+pub const PERM_REQUEST_TO_SPEAK: u64 = 1 << 32;
+pub const PERM_MANAGE_EVENTS: u64 = 1 << 33;
+pub const PERM_MANAGE_THREADS: u64 = 1 << 34;
+pub const PERM_CREATE_PUBLIC_THREADS: u64 = 1 << 35;
+pub const PERM_CREATE_PRIVATE_THREADS: u64 = 1 << 36;
+pub const PERM_USE_EXTERNAL_STICKERS: u64 = 1 << 37;
+pub const PERM_SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
+pub const PERM_USE_EMBEDDED_ACTIVITIES: u64 = 1 << 39;
+pub const PERM_MODERATE_MEMBERS: u64 = 1 << 40;
+pub const PERM_VIEW_CREATOR_MONETIZATION_ANALYTICS: u64 = 1 << 41;
+pub const PERM_USE_SOUNDBOARD: u64 = 1 << 42;
+pub const PERM_CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
+pub const PERM_CREATE_EVENTS: u64 = 1 << 44;
+pub const PERM_USE_EXTERNAL_SOUNDS: u64 = 1 << 45;
+pub const PERM_SEND_VOICE_MESSAGES: u64 = 1 << 46;
+pub const PERM_SET_VOICE_CHANNEL_STATUS: u64 = 1 << 48;
+pub const PERM_SEND_POLLS: u64 = 1 << 49;
+pub const PERM_USE_EXTERNAL_APPS: u64 = 1 << 50;
+pub const PERM_PIN_MESSAGES: u64 = 1 << 51;
+pub const PERM_BYPASS_SLOWMODE: u64 = 1 << 52;
+
+/// Mask of every defined Discord API v10 permission bit (bits 0..46 and 48..52).
+pub const PERM_ALL_DEFINED: u64 = ((@cast(u64, 1) << 47) - 1) | PERM_SET_VOICE_CHANNEL_STATUS | PERM_SEND_POLLS | PERM_USE_EXTERNAL_APPS | PERM_PIN_MESSAGES | PERM_BYPASS_SLOWMODE;
+
+/// Permission overwrite target types.
+pub const OVERWRITE_ROLE: u8 = 0;
+pub const OVERWRITE_MEMBER: u8 = 1;
+
+/// 64-bit Discord permissions bitfield.
+pub struct Permissions {
+    pub bits: u64;
+}
+
+pub proc Permissions.none(): Permissions {
+    return Permissions { .bits = 0 };
+}
+
+pub proc Permissions.all(): Permissions {
+    return Permissions { .bits = PERM_ALL_DEFINED };
+}
+
+pub proc Permissions.from_raw(bits: u64): Permissions {
+    return Permissions { .bits = bits };
+}
+
+/// Parses a Discord JSON permission decimal string (e.g. `"2147485696"` or `"0"`).
+pub proc Permissions.parse(text: str): DiscordErr!Permissions {
+    let trimmed: str = s.trim(text);
+    if trimmed.len == 0 {
+        return DiscordErr.InvalidPermissions;
+    }
+    mut i: usize = 0;
+    while i < trimmed.len {
+        let ch: u8 = trimmed[i];
+        if ch < 48 or ch > 57 {
+            return DiscordErr.InvalidPermissions;
+        }
+        i = i + 1;
+    }
+    let v: u64 = s.parse_u64(trimmed) catch {
+        return DiscordErr.InvalidPermissions;
+    };
+    return Permissions { .bits = v };
+}
+
+pub proc (p: Permissions) is_empty(): bool {
+    return p.bits == 0;
+}
+
+pub proc (p: Permissions) is_admin(): bool {
+    return (p.bits & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR;
+}
+
+pub proc (p: Permissions) has(flag: u64): bool {
+    return (p.bits & flag) == flag;
+}
+
+pub proc (p: Permissions) has_any(mask: u64): bool {
+    return (p.bits & mask) != 0;
+}
+
+pub proc (p: Permissions) with_flag(flag: u64): Permissions {
+    return Permissions { .bits = p.bits | flag };
+}
+
+pub proc (p: Permissions) without_flag(flag: u64): Permissions {
+    return Permissions { .bits = p.bits & (~flag) };
+}
+
+pub proc (p: Permissions) union_with(other: Permissions): Permissions {
+    return Permissions { .bits = p.bits | other.bits };
+}
+
+pub proc (p: Permissions) intersect_with(other: Permissions): Permissions {
+    return Permissions { .bits = p.bits & other.bits };
+}
+
+pub proc (p: Permissions) eq(other: Permissions): bool {
+    return p.bits == other.bits;
+}
+
+pub proc (p: Permissions) to_string(): String {
+    mut out: String = String.init();
+    out.push_u64(p.bits);
+    return out;
+}
+
+pub proc (p: Permissions) format_into(out: &mut String): void {
+    out.&.push_u64(p.bits);
+}
+
+/// A channel-level permission overwrite targeting a role (`OVERWRITE_ROLE`) or member (`OVERWRITE_MEMBER`).
+pub struct PermissionOverwrite {
+    pub id: Snowflake;
+    pub kind: u8;
+    pub allow: Permissions;
+    pub deny: Permissions;
+}
+
+pub proc PermissionOverwrite.role(role_id: Snowflake, allow: Permissions, deny: Permissions): PermissionOverwrite {
+    return PermissionOverwrite {
+        .id = role_id,
+        .kind = OVERWRITE_ROLE,
+        .allow = allow,
+        .deny = deny,
+    };
+}
+
+pub proc PermissionOverwrite.member(user_id: Snowflake, allow: Permissions, deny: Permissions): PermissionOverwrite {
+    return PermissionOverwrite {
+        .id = user_id,
+        .kind = OVERWRITE_MEMBER,
+        .allow = allow,
+        .deny = deny,
+    };
+}
+
+proc contains_snowflake(ids: []Snowflake, target: Snowflake): bool {
+    mut i: usize = 0;
+    while i < ids.len {
+        if ids[i].eq(target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Computes base guild-level permissions for a member before channel overwrites.
+/// Follows Discord's official permission hierarchy: guild owner and ADMINISTRATOR receive all permissions.
+pub proc compute_base_permissions(is_owner: bool, everyone_perms: Permissions, role_perms: []Permissions): Permissions {
+    if is_owner {
+        return Permissions.all();
+    }
+    mut perms: u64 = everyone_perms.bits;
+    mut i: usize = 0;
+    while i < role_perms.len {
+        perms = perms | role_perms[i].bits;
+        i = i + 1;
+    }
+    if (perms & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR {
+        return Permissions.all();
+    }
+    return Permissions { .bits = perms };
+}
+
+/// Applies channel permission overwrites on top of `base` permissions.
+/// Order: `@everyone` overwrite -> combined role overwrites -> member-specific overwrite.
+pub proc compute_overwrites(
+    base: Permissions,
+    guild_id: Snowflake,
+    user_id: Snowflake,
+    member_role_ids: []Snowflake,
+    overwrites: []PermissionOverwrite,
+): Permissions {
+    if base.is_admin() {
+        return Permissions.all();
+    }
+
+    mut perms: u64 = base.bits;
+
+    // 1. Apply @everyone overwrite (target id == guild_id)
+    mut i: usize = 0;
+    while i < overwrites.len {
+        let ow: PermissionOverwrite = overwrites[i];
+        if ow.kind == OVERWRITE_ROLE and ow.id.eq(guild_id) {
+            perms = (perms & (~ow.deny.bits)) | ow.allow.bits;
+            break;
+        }
+        i = i + 1;
+    }
+
+    // 2. Accumulate and apply all role-specific overwrites for the member's roles
+    mut role_allow: u64 = 0;
+    mut role_deny: u64 = 0;
+    i = 0;
+    while i < overwrites.len {
+        let ow: PermissionOverwrite = overwrites[i];
+        if ow.kind == OVERWRITE_ROLE and !ow.id.eq(guild_id) and contains_snowflake(member_role_ids, ow.id) {
+            role_allow = role_allow | ow.allow.bits;
+            role_deny = role_deny | ow.deny.bits;
+        }
+        i = i + 1;
+    }
+    perms = (perms & (~role_deny)) | role_allow;
+
+    // 3. Apply member-specific overwrite
+    i = 0;
+    while i < overwrites.len {
+        let ow: PermissionOverwrite = overwrites[i];
+        if ow.kind == OVERWRITE_MEMBER and ow.id.eq(user_id) {
+            perms = (perms & (~ow.deny.bits)) | ow.allow.bits;
+            break;
+        }
+        i = i + 1;
+    }
+
+    return Permissions { .bits = perms };
+}
+
+/// Convenience helper computing effective channel permissions from guild roles and channel overwrites.
+pub proc compute_channel_permissions(
+    is_owner: bool,
+    guild_id: Snowflake,
+    user_id: Snowflake,
+    everyone_perms: Permissions,
+    role_perms: []Permissions,
+    member_role_ids: []Snowflake,
+    overwrites: []PermissionOverwrite,
+): Permissions {
+    let base: Permissions = compute_base_permissions(is_owner, everyone_perms, role_perms);
+    return compute_overwrites(base, guild_id, user_id, member_role_ids, overwrites);
+}

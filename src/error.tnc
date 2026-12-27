@@ -6,6 +6,12 @@ pub enum DiscordErr : error {
     InvalidSnowflake,
     InvalidToken,
     InvalidConfig,
+    InvalidPermissions,
+    InvalidArgument,
+    PayloadTooLarge,
+    Unauthorized,
+    Forbidden,
+    NotFound,
     HttpError,
     TlsError,
     RateLimited,
@@ -19,6 +25,12 @@ pub proc (e: DiscordErr) to_str(): str {
         .InvalidSnowflake => return "invalid snowflake ID";
         .InvalidToken => return "invalid bot token";
         .InvalidConfig => return "invalid client config";
+        .InvalidPermissions => return "invalid permissions bitfield";
+        .InvalidArgument => return "invalid argument";
+        .PayloadTooLarge => return "payload exceeds discord limit";
+        .Unauthorized => return "unauthorized (401)";
+        .Forbidden => return "missing permissions (403)";
+        .NotFound => return "resource not found (404)";
         .HttpError => return "http request failed";
         .TlsError => return "tls connection error";
         .RateLimited => return "rate limited by discord";

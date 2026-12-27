@@ -1,0 +1,210 @@
+//! v0.2.0 Phase 1 built-in `#test` suite:
+//! - Extended Gateway Intents (bits 0..25)
+//! - 64-bit Discord Permissions (incl. Feb 2026 splits) + channel permission calculator
+//! - MessageFlags, ChannelFlags (incl. Nov 2026 OBFUSCATED), GuildMemberFlags, ChannelType
+//! - Tri-state Patch JSON serialization (Unset / Null / Value)
+
+import std.collections.string : String;
+import std.json.writer : JsonWriter;
+import std.string as s;
+import ..src.error : DiscordErr;
+import ..src.snowflake : Snowflake;
+import ..src.intents as intents;
+import ..src.intents : Intents;
+import ..src.permissions as perms;
+import ..src.permissions : Permissions, PermissionOverwrite;
+import ..src.flags as flags;
+import ..src.flags : MessageFlags, ChannelFlags, GuildMemberFlags;
+import ..src.patch as patch;
+import ..src.patch : PatchStr, PatchI64, PatchU64, PatchBool, PatchSnowflake, PatchPermissions;
+
+proc is_bad_perms(text: str): bool {
+    let _ = Permissions.parse(text) catch {
+        return true;
+    };
+    return false;
+}
+
+#test "v2 phase1: extended intents bits 16..25 and privileged checks"
+proc test_v2_intents(): void {
+    let non_priv: Intents = Intents.all_non_privileged();
+    @assert(!non_priv.has_privileged());
+    @assert(non_priv.has(intents.GUILD_SCHEDULED_EVENTS));
+    @assert(non_priv.has(intents.AUTO_MODERATION_CONFIGURATION));
+    @assert(non_priv.has(intents.AUTO_MODERATION_EXECUTION));
+    @assert(non_priv.has(intents.GUILD_MESSAGE_POLLS));
+    @assert(non_priv.has(intents.DIRECT_MESSAGE_POLLS));
+    @assert(!non_priv.has(intents.GUILD_MEMBERS));
+    @assert(!non_priv.has(intents.GUILD_PRESENCES));
+    @assert(!non_priv.has(intents.MESSAGE_CONTENT));
+
+    let all_i: Intents = Intents.all();
+    @assert(all_i.has_privileged());
+    @assert(all_i.has(intents.GUILD_MEMBERS));
+    @assert(all_i.has(intents.GUILD_PRESENCES));
+    @assert(all_i.has(intents.MESSAGE_CONTENT));
+    @assert(all_i.has(intents.DIRECT_MESSAGE_POLLS));
+
+    let polls: Intents = Intents.none().with_flag(intents.GUILD_MESSAGE_POLLS);
+    let combined: Intents = Intents.default_non_privileged().union_with(polls);
+    @assert(combined.has(intents.GUILD_MESSAGE_POLLS));
+    let inter: Intents = combined.intersect_with(polls);
+    @assert(inter.bits == intents.GUILD_MESSAGE_POLLS);
+}
+
+#test "v2 phase1: 64-bit permissions parse, format, and Feb 2026 split bits"
+proc test_v2_permissions_parse_and_bits(): void {
+    let zero: Permissions = Permissions.parse("0") catch {
+        @assert(false);
+        return;
+    };
+    @assert(zero.is_empty());
+
+    // Combine high bits including Feb 2026 split bits (bits 43, 44, 51, 52)
+    let p: Permissions = Permissions.none().with_flag(perms.PERM_VIEW_CHANNEL).with_flag(perms.PERM_SEND_MESSAGES).with_flag(perms.PERM_CREATE_GUILD_EXPRESSIONS).with_flag(perms.PERM_CREATE_EVENTS).with_flag(perms.PERM_SEND_POLLS).with_flag(perms.PERM_PIN_MESSAGES).with_flag(perms.PERM_BYPASS_SLOWMODE);
+
+    @assert(p.has(perms.PERM_PIN_MESSAGES));
+    @assert(p.has(perms.PERM_BYPASS_SLOWMODE));
+    @assert(p.has(perms.PERM_CREATE_GUILD_EXPRESSIONS));
+    @assert(p.has(perms.PERM_CREATE_EVENTS));
+    @assert(!p.is_admin());
+
+    mut as_str: String = p.to_string();
+    defer as_str.deinit();
+
+    let roundtrip: Permissions = Permissions.parse(as_str.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    @assert(roundtrip.eq(p));
+
+    @assert(is_bad_perms(""));
+    @assert(is_bad_perms("-1"));
+    @assert(is_bad_perms("123abc"));
+    @assert(s.eq(DiscordErr.InvalidPermissions.to_str(), "invalid permissions bitfield"));
+}
+
+#test "v2 phase1: channel permission calculator hierarchy"
+proc test_v2_permission_calculator(): void {
+    let guild_id: Snowflake = Snowflake.from_u64(1000);
+    let user_id: Snowflake = Snowflake.from_u64(2000);
+    let role_mod: Snowflake = Snowflake.from_u64(3001);
+    let role_muted: Snowflake = Snowflake.from_u64(3002);
+
+    let everyone_p: Permissions = Permissions.none().with_flag(perms.PERM_VIEW_CHANNEL).with_flag(perms.PERM_SEND_MESSAGES);
+    let mod_p: Permissions = Permissions.none().with_flag(perms.PERM_PIN_MESSAGES);
+
+    mut role_perms_arr: [1]Permissions = [mod_p];
+    mut member_roles_arr: [2]Snowflake = [role_mod, role_muted];
+
+    // Overwrites:
+    // - @everyone denies SEND_MESSAGES
+    // - role_mod allows SEND_MESSAGES, denies PIN_MESSAGES
+    // - role_muted denies VIEW_CHANNEL
+    // - member override allows VIEW_CHANNEL and BYPASS_SLOWMODE
+    mut ows: [4]PermissionOverwrite = [
+        PermissionOverwrite.role(guild_id, Permissions.none(), Permissions.from_raw(perms.PERM_SEND_MESSAGES)),
+        PermissionOverwrite.role(role_mod, Permissions.from_raw(perms.PERM_SEND_MESSAGES), Permissions.from_raw(perms.PERM_PIN_MESSAGES)),
+        PermissionOverwrite.role(role_muted, Permissions.none(), Permissions.from_raw(perms.PERM_VIEW_CHANNEL)),
+        PermissionOverwrite.member(user_id, Permissions.from_raw(perms.PERM_VIEW_CHANNEL | perms.PERM_BYPASS_SLOWMODE), Permissions.none()),
+    ];
+
+    let eff: Permissions = perms.compute_channel_permissions(
+        false,
+        guild_id,
+        user_id,
+        everyone_p,
+        role_perms_arr[0..1],
+        member_roles_arr[0..2],
+        ows[0..4]
+    );
+
+    // @everyone denied SEND_MESSAGES, role_mod re-allowed it
+    @assert(eff.has(perms.PERM_SEND_MESSAGES));
+    // role_mod denied PIN_MESSAGES, member did not re-allow it
+    @assert(!eff.has(perms.PERM_PIN_MESSAGES));
+    // role_muted denied VIEW_CHANNEL, member override re-allowed it + granted BYPASS_SLOWMODE
+    @assert(eff.has(perms.PERM_VIEW_CHANNEL));
+    @assert(eff.has(perms.PERM_BYPASS_SLOWMODE));
+
+    // Guild owner always gets all permissions regardless of denies
+    let owner_eff: Permissions = perms.compute_channel_permissions(
+        true,
+        guild_id,
+        user_id,
+        Permissions.none(),
+        role_perms_arr[0..0],
+        member_roles_arr[0..0],
+        ows[0..4]
+    );
+    @assert(owner_eff.is_admin());
+    @assert(owner_eff.has(perms.PERM_PIN_MESSAGES));
+
+    // ADMINISTRATOR role always bypasses overwrites
+    mut admin_roles: [1]Permissions = [Permissions.from_raw(perms.PERM_ADMINISTRATOR)];
+    let admin_eff: Permissions = perms.compute_channel_permissions(
+        false,
+        guild_id,
+        user_id,
+        Permissions.none(),
+        admin_roles[0..1],
+        member_roles_arr[0..0],
+        ows[0..4]
+    );
+    @assert(admin_eff.is_admin());
+    @assert(admin_eff.has(perms.PERM_BYPASS_SLOWMODE));
+}
+
+#test "v2 phase1: message flags, channel flags (obfuscated), and member flags"
+proc test_v2_flags(): void {
+    let mf: MessageFlags = MessageFlags.none().with_flag(flags.MSG_FLAG_EPHEMERAL).with_flag(flags.MSG_FLAG_IS_COMPONENTS_V2);
+    @assert(mf.is_ephemeral());
+    @assert(mf.is_components_v2());
+    @assert(!mf.has_snapshot());
+
+    let mf2: MessageFlags = mf.without_flag(flags.MSG_FLAG_EPHEMERAL).with_flag(flags.MSG_FLAG_HAS_SNAPSHOT);
+    @assert(!mf2.is_ephemeral());
+    @assert(mf2.has_snapshot());
+
+    let cf: ChannelFlags = ChannelFlags.from_raw(flags.CHAN_FLAG_OBFUSCATED | flags.CHAN_FLAG_PINNED);
+    @assert(cf.is_obfuscated());
+    @assert(cf.has(flags.CHAN_FLAG_PINNED));
+    @assert(s.eq(flags.HIDDEN_CHANNEL_NAME, "___hidden___"));
+
+    @assert(flags.is_thread_channel_type(flags.CHANNEL_PUBLIC_THREAD));
+    @assert(flags.is_thread_channel_type(flags.CHANNEL_PRIVATE_THREAD));
+    @assert(flags.is_thread_channel_type(flags.CHANNEL_ANNOUNCEMENT_THREAD));
+    @assert(!flags.is_thread_channel_type(flags.CHANNEL_GUILD_TEXT));
+    @assert(!flags.is_thread_channel_type(flags.CHANNEL_GUILD_FORUM));
+
+    let gmf: GuildMemberFlags = GuildMemberFlags.none().with_flag(flags.MEMBER_FLAG_COMPLETED_ONBOARDING);
+    @assert(gmf.has(flags.MEMBER_FLAG_COMPLETED_ONBOARDING));
+    @assert(!gmf.has(flags.MEMBER_FLAG_IS_GUEST));
+}
+
+#test "v2 phase1: tri-state Patch JSON serialization"
+proc test_v2_patch_json(): void {
+    mut w: JsonWriter = JsonWriter.init();
+    defer w.deinit();
+
+    let sid: Snowflake = Snowflake.from_u64(175928847299117063);
+    let perm_val: Permissions = Permissions.from_raw(perms.PERM_SEND_MESSAGES | perms.PERM_PIN_MESSAGES);
+
+    w.begin_object();
+    patch.write_patch_str(&mut w, "name", PatchStr.of("general"));
+    patch.write_patch_str(&mut w, "topic", PatchStr.null_val());
+    patch.write_patch_str(&mut w, "omitted_str", PatchStr.unset());
+    patch.write_patch_i64(&mut w, "position", PatchI64.of(3));
+    patch.write_patch_i64(&mut w, "omitted_i64", PatchI64.unset());
+    patch.write_patch_u64(&mut w, "rate_limit", PatchU64.of(10));
+    patch.write_patch_bool(&mut w, "nsfw", PatchBool.of(false));
+    patch.write_patch_bool(&mut w, "archived", PatchBool.null_val());
+    patch.write_patch_snowflake(&mut w, "parent_id", PatchSnowflake.of(sid));
+    patch.write_patch_snowflake(&mut w, "cleared_parent", PatchSnowflake.null_val());
+    patch.write_patch_permissions(&mut w, "permissions", PatchPermissions.of(perm_val));
+    patch.write_patch_permissions(&mut w, "omitted_perms", PatchPermissions.unset());
+    w.end_object();
+
+    let expected: str = "{\"name\":\"general\",\"topic\":null,\"position\":3,\"rate_limit\":10,\"nsfw\":false,\"archived\":null,\"parent_id\":\"175928847299117063\",\"cleared_parent\":null,\"permissions\":\"2251799813687296\"}";
+    @assert(s.eq(w.as_str(), expected));
+}

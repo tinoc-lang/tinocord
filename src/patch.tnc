@@ -1,0 +1,277 @@
+//! Tri-state `Patch` field types and `JsonWriter` serialization helpers (`tinocord.patch`).
+//!
+//! Discord PATCH endpoints distinguish three states for nullable fields:
+//! - `Unset`: omit the key from the JSON payload (leave existing value untouched)
+//! - `Null`:  serialize `"key": null` (explicitly clear the field on Discord)
+//! - `Value`: serialize `"key": <value>` (update the field to the new value)
+
+import std.collections.string : String;
+import std.json.writer : JsonWriter;
+import .snowflake : Snowflake;
+import .permissions : Permissions;
+
+pub enum PatchState {
+    Unset,
+    Null,
+    Value,
+}
+
+/// Tri-state patch wrapper for a borrowed `str`.
+pub struct PatchStr {
+    pub state: PatchState;
+    pub value: str;
+}
+
+pub proc PatchStr.unset(): PatchStr {
+    return PatchStr { .state = PatchState.Unset, .value = "" };
+}
+
+pub proc PatchStr.null_val(): PatchStr {
+    return PatchStr { .state = PatchState.Null, .value = "" };
+}
+
+pub proc PatchStr.of(v: str): PatchStr {
+    return PatchStr { .state = PatchState.Value, .value = v };
+}
+
+pub proc (p: PatchStr) is_unset(): bool {
+    return p.state == PatchState.Unset;
+}
+
+pub proc (p: PatchStr) is_null(): bool {
+    return p.state == PatchState.Null;
+}
+
+pub proc (p: PatchStr) is_value(): bool {
+    return p.state == PatchState.Value;
+}
+
+/// Tri-state patch wrapper for `i64`.
+pub struct PatchI64 {
+    pub state: PatchState;
+    pub value: i64;
+}
+
+pub proc PatchI64.unset(): PatchI64 {
+    return PatchI64 { .state = PatchState.Unset, .value = 0 };
+}
+
+pub proc PatchI64.null_val(): PatchI64 {
+    return PatchI64 { .state = PatchState.Null, .value = 0 };
+}
+
+pub proc PatchI64.of(v: i64): PatchI64 {
+    return PatchI64 { .state = PatchState.Value, .value = v };
+}
+
+pub proc (p: PatchI64) is_unset(): bool {
+    return p.state == PatchState.Unset;
+}
+
+pub proc (p: PatchI64) is_null(): bool {
+    return p.state == PatchState.Null;
+}
+
+pub proc (p: PatchI64) is_value(): bool {
+    return p.state == PatchState.Value;
+}
+
+/// Tri-state patch wrapper for `u64`.
+pub struct PatchU64 {
+    pub state: PatchState;
+    pub value: u64;
+}
+
+pub proc PatchU64.unset(): PatchU64 {
+    return PatchU64 { .state = PatchState.Unset, .value = 0 };
+}
+
+pub proc PatchU64.null_val(): PatchU64 {
+    return PatchU64 { .state = PatchState.Null, .value = 0 };
+}
+
+pub proc PatchU64.of(v: u64): PatchU64 {
+    return PatchU64 { .state = PatchState.Value, .value = v };
+}
+
+pub proc (p: PatchU64) is_unset(): bool {
+    return p.state == PatchState.Unset;
+}
+
+pub proc (p: PatchU64) is_null(): bool {
+    return p.state == PatchState.Null;
+}
+
+pub proc (p: PatchU64) is_value(): bool {
+    return p.state == PatchState.Value;
+}
+
+/// Tri-state patch wrapper for `bool`.
+pub struct PatchBool {
+    pub state: PatchState;
+    pub value: bool;
+}
+
+pub proc PatchBool.unset(): PatchBool {
+    return PatchBool { .state = PatchState.Unset, .value = false };
+}
+
+pub proc PatchBool.null_val(): PatchBool {
+    return PatchBool { .state = PatchState.Null, .value = false };
+}
+
+pub proc PatchBool.of(v: bool): PatchBool {
+    return PatchBool { .state = PatchState.Value, .value = v };
+}
+
+pub proc (p: PatchBool) is_unset(): bool {
+    return p.state == PatchState.Unset;
+}
+
+pub proc (p: PatchBool) is_null(): bool {
+    return p.state == PatchState.Null;
+}
+
+pub proc (p: PatchBool) is_value(): bool {
+    return p.state == PatchState.Value;
+}
+
+/// Tri-state patch wrapper for `Snowflake`.
+pub struct PatchSnowflake {
+    pub state: PatchState;
+    pub value: Snowflake;
+}
+
+pub proc PatchSnowflake.unset(): PatchSnowflake {
+    return PatchSnowflake { .state = PatchState.Unset, .value = Snowflake.from_u64(0) };
+}
+
+pub proc PatchSnowflake.null_val(): PatchSnowflake {
+    return PatchSnowflake { .state = PatchState.Null, .value = Snowflake.from_u64(0) };
+}
+
+pub proc PatchSnowflake.of(v: Snowflake): PatchSnowflake {
+    return PatchSnowflake { .state = PatchState.Value, .value = v };
+}
+
+pub proc (p: PatchSnowflake) is_unset(): bool {
+    return p.state == PatchState.Unset;
+}
+
+pub proc (p: PatchSnowflake) is_null(): bool {
+    return p.state == PatchState.Null;
+}
+
+pub proc (p: PatchSnowflake) is_value(): bool {
+    return p.state == PatchState.Value;
+}
+
+/// Tri-state patch wrapper for `Permissions`.
+pub struct PatchPermissions {
+    pub state: PatchState;
+    pub value: Permissions;
+}
+
+pub proc PatchPermissions.unset(): PatchPermissions {
+    return PatchPermissions { .state = PatchState.Unset, .value = Permissions.none() };
+}
+
+pub proc PatchPermissions.null_val(): PatchPermissions {
+    return PatchPermissions { .state = PatchState.Null, .value = Permissions.none() };
+}
+
+pub proc PatchPermissions.of(v: Permissions): PatchPermissions {
+    return PatchPermissions { .state = PatchState.Value, .value = v };
+}
+
+pub proc (p: PatchPermissions) is_unset(): bool {
+    return p.state == PatchState.Unset;
+}
+
+pub proc (p: PatchPermissions) is_null(): bool {
+    return p.state == PatchState.Null;
+}
+
+pub proc (p: PatchPermissions) is_value(): bool {
+    return p.state == PatchState.Value;
+}
+
+// === JsonWriter Helpers ===
+
+pub proc write_patch_str(w: &mut JsonWriter, key: str, p: PatchStr): void {
+    if p.state == PatchState.Unset {
+        return;
+    }
+    w.&.key(key);
+    if p.state == PatchState.Null {
+        w.&.val_null();
+    } else {
+        w.&.val_str(p.value);
+    }
+}
+
+pub proc write_patch_i64(w: &mut JsonWriter, key: str, p: PatchI64): void {
+    if p.state == PatchState.Unset {
+        return;
+    }
+    w.&.key(key);
+    if p.state == PatchState.Null {
+        w.&.val_null();
+    } else {
+        w.&.val_i64(p.value);
+    }
+}
+
+pub proc write_patch_u64(w: &mut JsonWriter, key: str, p: PatchU64): void {
+    if p.state == PatchState.Unset {
+        return;
+    }
+    w.&.key(key);
+    if p.state == PatchState.Null {
+        w.&.val_null();
+    } else {
+        w.&.val_u64(p.value);
+    }
+}
+
+pub proc write_patch_bool(w: &mut JsonWriter, key: str, p: PatchBool): void {
+    if p.state == PatchState.Unset {
+        return;
+    }
+    w.&.key(key);
+    if p.state == PatchState.Null {
+        w.&.val_null();
+    } else {
+        w.&.val_bool(p.value);
+    }
+}
+
+/// Serializes a Snowflake patch as a JSON decimal string (or `null`, or omits when `Unset`).
+pub proc write_patch_snowflake(w: &mut JsonWriter, key: str, p: PatchSnowflake): void {
+    if p.state == PatchState.Unset {
+        return;
+    }
+    w.&.key(key);
+    if p.state == PatchState.Null {
+        w.&.val_null();
+    } else {
+        mut s_val: String = p.value.to_string();
+        defer s_val.deinit();
+        w.&.val_str(s_val.as_str());
+    }
+}
+
+/// Serializes a Permissions patch as a JSON decimal string (or `null`, or omits when `Unset`).
+pub proc write_patch_permissions(w: &mut JsonWriter, key: str, p: PatchPermissions): void {
+    if p.state == PatchState.Unset {
+        return;
+    }
+    w.&.key(key);
+    if p.state == PatchState.Null {
+        w.&.val_null();
+    } else {
+        mut s_val: String = p.value.to_string();
+        defer s_val.deinit();
+        w.&.val_str(s_val.as_str());
+    }
+}

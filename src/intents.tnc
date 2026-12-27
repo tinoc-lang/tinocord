@@ -1,4 +1,5 @@
 //! Discord Gateway Intent bitflags (`tinocord.intents`).
+//! Covers all Discord API v10 Gateway Intents (bits 0..25).
 
 pub const GUILDS: u64 = 1 << 0;
 pub const GUILD_MEMBERS: u64 = 1 << 1;
@@ -16,6 +17,14 @@ pub const DIRECT_MESSAGES: u64 = 1 << 12;
 pub const DIRECT_MESSAGE_REACTIONS: u64 = 1 << 13;
 pub const DIRECT_MESSAGE_TYPING: u64 = 1 << 14;
 pub const MESSAGE_CONTENT: u64 = 1 << 15;
+pub const GUILD_SCHEDULED_EVENTS: u64 = 1 << 16;
+pub const AUTO_MODERATION_CONFIGURATION: u64 = 1 << 20;
+pub const AUTO_MODERATION_EXECUTION: u64 = 1 << 21;
+pub const GUILD_MESSAGE_POLLS: u64 = 1 << 24;
+pub const DIRECT_MESSAGE_POLLS: u64 = 1 << 25;
+
+/// Mask of all privileged intents (require portal toggle / verification above 10,000 users).
+pub const PRIVILEGED_INTENTS: u64 = GUILD_MEMBERS | GUILD_PRESENCES | MESSAGE_CONTENT;
 
 /// Bitset wrapper for Discord Gateway Intents.
 pub struct Intents {
@@ -37,6 +46,24 @@ pub proc Intents.default_non_privileged(): Intents {
     };
 }
 
+/// All non-privileged Discord API v10 intents combined.
+pub proc Intents.all_non_privileged(): Intents {
+    return Intents {
+        .bits = GUILDS | GUILD_MODERATION | GUILD_EXPRESSIONS | GUILD_INTEGRATIONS |
+        GUILD_WEBHOOKS | GUILD_INVITES | GUILD_VOICE_STATES | GUILD_MESSAGES |
+        GUILD_MESSAGE_REACTIONS | GUILD_MESSAGE_TYPING | DIRECT_MESSAGES |
+        DIRECT_MESSAGE_REACTIONS | DIRECT_MESSAGE_TYPING | GUILD_SCHEDULED_EVENTS |
+        AUTO_MODERATION_CONFIGURATION | AUTO_MODERATION_EXECUTION |
+        GUILD_MESSAGE_POLLS | DIRECT_MESSAGE_POLLS,
+    };
+}
+
+/// Every Discord API v10 intent including privileged intents.
+pub proc Intents.all(): Intents {
+    let base: Intents = Intents.all_non_privileged();
+    return Intents { .bits = base.bits | PRIVILEGED_INTENTS };
+}
+
 /// Preset for classic prefix/text command bots (requires MESSAGE_CONTENT enabled in portal).
 pub proc Intents.all_message_bot(): Intents {
     return Intents {
@@ -48,10 +75,22 @@ pub proc (i: Intents) has(flag: u64): bool {
     return (i.bits & flag) == flag;
 }
 
+pub proc (i: Intents) has_privileged(): bool {
+    return (i.bits & PRIVILEGED_INTENTS) != 0;
+}
+
 pub proc (i: Intents) with_flag(flag: u64): Intents {
     return Intents { .bits = i.bits | flag };
 }
 
 pub proc (i: Intents) without_flag(flag: u64): Intents {
     return Intents { .bits = i.bits & (~flag) };
+}
+
+pub proc (i: Intents) union_with(other: Intents): Intents {
+    return Intents { .bits = i.bits | other.bits };
+}
+
+pub proc (i: Intents) intersect_with(other: Intents): Intents {
+    return Intents { .bits = i.bits & other.bits };
 }
