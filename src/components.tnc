@@ -147,9 +147,9 @@ pub proc (sel: &mut StringSelect) deinit(): void {
 
 pub proc (sel: &mut StringSelect) add_option(label: str, value: str, description: str): void {
     sel.&.options.push(SelectOption {
-        .label = String.from_str(label),
-        .value = String.from_str(value),
-        .description = String.from_str(description),
+            .label = String.from_str(label),
+            .value = String.from_str(value),
+            .description = String.from_str(description),
     });
 }
 

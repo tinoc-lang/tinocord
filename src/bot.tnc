@@ -100,8 +100,7 @@ proc send_heartbeat_now(ws: &mut WsClient, sess: &mut GatewaySession, t_ms: u64)
     return;
 }
 
-proc noop_interaction(_rest: RestClient, _interaction: &InteractionEvent): void {
-}
+proc noop_interaction(_rest: RestClient, _interaction: &InteractionEvent): void {}
 
 /// Runs a single Gateway WebSocket connection dispatching both messages and interactions.
 pub proc (b: &mut BotClient) run_once_with_interactions(
@@ -199,8 +198,7 @@ pub proc (b: &mut BotClient) run_once_with_interactions(
             .ReconnectFresh => {
                 io.println("[tinocord] session invalidated, starting fresh...");
                 return DiscordErr.GatewayError;
-            }
-            else => {}
+            } else => {}
         }
 
         if pkt.op == gw_proto.GW_DISPATCH {

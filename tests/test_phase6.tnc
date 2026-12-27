@@ -43,7 +43,6 @@ proc test_frame_roundtrip(): void {
     let sl = encoded.as_slice();
     @assert(sl[0] == 0x81); // FIN + TEXT
     @assert((sl[1] & 0x80) != 0); // MASK bit set
-
     let decoded_opt = ws.decode_frame_from_bytes(sl);
     @assert(decoded_opt.is_some());
     mut f: WsFrame = decoded_opt.unwrap();

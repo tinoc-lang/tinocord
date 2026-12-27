@@ -183,9 +183,9 @@ pub proc decode_frame_from_bytes(data: []u8): Option(WsFrame) {
     }
 
     return Option(WsFrame).some(WsFrame {
-        .fin = fin,
-        .opcode = opcode,
-        .payload = payload,
+            .fin = fin,
+            .opcode = opcode,
+            .payload = payload,
     });
 }
 

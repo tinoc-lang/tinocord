@@ -20,13 +20,27 @@ pub enum EventKind {
 }
 
 pub proc parse_event_kind(event_name: str): EventKind {
-    if s.eq(event_name, "READY") { return .Ready; }
-    if s.eq(event_name, "MESSAGE_CREATE") { return .MessageCreate; }
-    if s.eq(event_name, "MESSAGE_UPDATE") { return .MessageUpdate; }
-    if s.eq(event_name, "MESSAGE_DELETE") { return .MessageDelete; }
-    if s.eq(event_name, "MESSAGE_REACTION_ADD") { return .MessageReactionAdd; }
-    if s.eq(event_name, "GUILD_CREATE") { return .GuildCreate; }
-    if s.eq(event_name, "INTERACTION_CREATE") { return .InteractionCreate; }
+    if s.eq(event_name, "READY") {
+        return .Ready;
+    }
+    if s.eq(event_name, "MESSAGE_CREATE") {
+        return .MessageCreate;
+    }
+    if s.eq(event_name, "MESSAGE_UPDATE") {
+        return .MessageUpdate;
+    }
+    if s.eq(event_name, "MESSAGE_DELETE") {
+        return .MessageDelete;
+    }
+    if s.eq(event_name, "MESSAGE_REACTION_ADD") {
+        return .MessageReactionAdd;
+    }
+    if s.eq(event_name, "GUILD_CREATE") {
+        return .GuildCreate;
+    }
+    if s.eq(event_name, "INTERACTION_CREATE") {
+        return .InteractionCreate;
+    }
     return .Unknown;
 }
 

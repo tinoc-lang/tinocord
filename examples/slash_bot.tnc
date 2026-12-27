@@ -21,8 +21,7 @@ import ..src.commands : SlashCommand;
 import ..src.interactions as ix;
 import ..src.interactions : InteractionEvent;
 
-proc on_message(_rest: RestClient, _msg: &MessageEvent): void {
-}
+proc on_message(_rest: RestClient, _msg: &MessageEvent): void {}
 
 proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
     if interaction.&.is_command() {

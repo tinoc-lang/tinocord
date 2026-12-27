@@ -63,10 +63,10 @@ pub proc (cmd: &mut SlashCommand) deinit(): void {
 
 pub proc (cmd: &mut SlashCommand) add_option(opt_type: i64, name: str, description: str, required: bool): void {
     cmd.&.options.push(CommandOption {
-        .opt_type = opt_type,
-        .name = String.from_str(name),
-        .description = String.from_str(description),
-        .required = required,
+            .opt_type = opt_type,
+            .name = String.from_str(name),
+            .description = String.from_str(description),
+            .required = required,
     });
 }
 
@@ -186,9 +186,15 @@ pub proc path_guild_command(app_id: str, guild_id: str, command_id: str): String
 // === Live Registration Endpoints ===
 
 proc check_status(status: u16): DiscordErr!void {
-    if status == 429 { return DiscordErr.RateLimited; }
-    if status == 401 { return DiscordErr.InvalidToken; }
-    if status < 200 or status >= 300 { return DiscordErr.HttpError; }
+    if status == 429 {
+        return DiscordErr.RateLimited;
+    }
+    if status == 401 {
+        return DiscordErr.InvalidToken;
+    }
+    if status < 200 or status >= 300 {
+        return DiscordErr.HttpError;
+    }
     return;
 }
 
