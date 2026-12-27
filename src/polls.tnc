@@ -1,0 +1,436 @@
+//! Discord API v10 Full Reactions & Polls module (`tinocord.polls`).
+//!
+//! Covers Unicode & custom emoji reactions (including Super Reactions `type=1`),
+//! reaction user listing/deletion, Poll creation with full Discord v10 limits
+//! (300-char question, 1–10 answers up to 55 chars, 1–768h duration), answer
+//! voter pagination, and early poll expiration.
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.encoding.url as url_enc;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .rest : RestClient, HttpResponse, utf8_char_count, map_http_status_err;
+import .endpoints : SentMessage, parse_sent_message, path_channel_messages, path_channel_message;
+
+// Reaction types
+pub const REACTION_NORMAL: u8 = 0;
+pub const REACTION_BURST: u8 = 1;
+pub const MAX_REACTIONS_FETCH_LIMIT: u32 = 100;
+
+// Poll limits (Discord API v10)
+pub const POLL_LAYOUT_DEFAULT: u8 = 1;
+pub const POLL_MAX_QUESTION_LEN: usize = 300;
+pub const POLL_MAX_ANSWER_LEN: usize = 55;
+pub const POLL_MIN_ANSWERS: usize = 1;
+pub const POLL_MAX_ANSWERS: usize = 10;
+pub const POLL_MIN_DURATION_HOURS: u32 = 1;
+pub const POLL_MAX_DURATION_HOURS: u32 = 768;
+pub const POLL_MAX_VOTERS_LIMIT: u32 = 100;
+
+// === Reactions Path Builders & Helpers ===
+
+/// URL-encodes a Unicode emoji (e.g. `"👍"`) or custom emoji (`"name:id"`) for reaction routes.
+pub proc encode_reaction_emoji(emoji: str): String {
+    return url_enc.encode_component(emoji);
+}
+
+pub proc path_reactions_all(channel_id: str, message_id: str): String {
+    mut p: String = path_channel_message(channel_id, message_id);
+    p.push_str("/reactions");
+    return p;
+}
+
+pub proc path_reactions_emoji(channel_id: str, message_id: str, emoji: str): String {
+    mut p: String = path_reactions_all(channel_id, message_id);
+    mut enc: String = encode_reaction_emoji(emoji);
+    defer enc.deinit();
+    p.push_byte(47); // '/'
+    p.push_str(enc.as_str());
+    return p;
+}
+
+pub proc path_reaction_own(channel_id: str, message_id: str, emoji: str): String {
+    mut p: String = path_reactions_emoji(channel_id, message_id, emoji);
+    p.push_str("/@me");
+    return p;
+}
+
+pub proc path_reaction_user(channel_id: str, message_id: str, emoji: str, user_id: str): String {
+    mut p: String = path_reactions_emoji(channel_id, message_id, emoji);
+    p.push_byte(47);
+    p.push_str(user_id);
+    return p;
+}
+
+/// Builds `GET /channels/{cid}/messages/{mid}/reactions/{emoji}?type={0|1}[&after=...][&limit=N]`.
+pub proc path_reaction_users(channel_id: str, message_id: str, emoji: str, reaction_type: u8, after: str, limit: u32): String {
+    mut p: String = path_reactions_emoji(channel_id, message_id, emoji);
+    p.push_str("?type=");
+    p.push_u64(@cast(u64, reaction_type));
+    if after.len > 0 {
+        p.push_str("&after=");
+        p.push_str(after);
+    }
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > MAX_REACTIONS_FETCH_LIMIT {
+            lim = MAX_REACTIONS_FETCH_LIMIT;
+        }
+        p.push_str("&limit=");
+        p.push_u64(@cast(u64, lim));
+    }
+    return p;
+}
+
+// === Reactions REST Calls ===
+
+pub proc add_reaction_emoji(client: RestClient, channel_id: str, message_id: str, emoji: str): DiscordErr!void {
+    mut path: String = path_reaction_own(channel_id, message_id, emoji);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.put(path.as_str(), "");
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc delete_own_reaction(client: RestClient, channel_id: str, message_id: str, emoji: str): DiscordErr!void {
+    mut path: String = path_reaction_own(channel_id, message_id, emoji);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc delete_user_reaction(client: RestClient, channel_id: str, message_id: str, emoji: str, user_id: str): DiscordErr!void {
+    mut path: String = path_reaction_user(channel_id, message_id, emoji, user_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc get_reaction_users_raw(client: RestClient, channel_id: str, message_id: str, emoji: str, reaction_type: u8, after: str, limit: u32): DiscordErr!HttpResponse {
+    mut path: String = path_reaction_users(channel_id, message_id, emoji, reaction_type, after, limit);
+    defer path.deinit();
+    return client.get(path.as_str());
+}
+
+pub proc delete_all_reactions(client: RestClient, channel_id: str, message_id: str): DiscordErr!void {
+    mut path: String = path_reactions_all(channel_id, message_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc delete_all_reactions_for_emoji(client: RestClient, channel_id: str, message_id: str, emoji: str): DiscordErr!void {
+    mut path: String = path_reactions_emoji(channel_id, message_id, emoji);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+// === Polls Builder & Validation ===
+
+/// A single answer option when creating a Discord Poll.
+pub struct PollAnswerInput {
+    pub text: str;
+    pub emoji_id: str;
+    pub emoji_name: str;
+}
+
+pub proc PollAnswerInput.text_only(text: str): PollAnswerInput {
+    return PollAnswerInput {
+        .text = text,
+        .emoji_id = "",
+        .emoji_name = "",
+    };
+}
+
+pub proc PollAnswerInput.with_unicode_emoji(text: str, emoji: str): PollAnswerInput {
+    return PollAnswerInput {
+        .text = text,
+        .emoji_id = "",
+        .emoji_name = emoji,
+    };
+}
+
+pub proc PollAnswerInput.with_custom_emoji(text: str, emoji_id: str, emoji_name: str): PollAnswerInput {
+    return PollAnswerInput {
+        .text = text,
+        .emoji_id = emoji_id,
+        .emoji_name = emoji_name,
+    };
+}
+
+/// Poll creation request payload.
+pub struct PollCreate {
+    pub question: str;
+    pub answers: []PollAnswerInput;
+    pub duration_hours: u32;
+    pub allow_multiselect: bool;
+    pub layout_type: u8;
+}
+
+/// Validates a `PollCreate` against Discord API v10 limits:
+/// - question: 1..300 UTF-8 characters
+/// - answers: 1..10 items, each 1..55 UTF-8 characters
+/// - duration_hours: 1..768 hours (up to 32 days)
+pub proc validate_poll(poll: PollCreate): DiscordErr!void {
+    let q_len: usize = utf8_char_count(poll.question);
+    if q_len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if q_len > POLL_MAX_QUESTION_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if poll.answers.len < POLL_MIN_ANSWERS {
+        return DiscordErr.InvalidArgument;
+    }
+    if poll.answers.len > POLL_MAX_ANSWERS {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if poll.duration_hours < POLL_MIN_DURATION_HOURS or poll.duration_hours > POLL_MAX_DURATION_HOURS {
+        return DiscordErr.InvalidArgument;
+    }
+    mut i: usize = 0;
+    while i < poll.answers.len {
+        let a_len: usize = utf8_char_count(poll.answers[i].text);
+        if a_len == 0 {
+            return DiscordErr.InvalidArgument;
+        }
+        if a_len > POLL_MAX_ANSWER_LEN {
+            return DiscordErr.PayloadTooLarge;
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+/// Writes the `"poll": {...}` field into an open JSON object writer.
+pub proc write_poll_json(w: &mut jw.JsonWriter, poll: PollCreate): DiscordErr!void {
+    try validate_poll(poll);
+
+    mut layout: u8 = poll.layout_type;
+    if layout == 0 {
+        layout = POLL_LAYOUT_DEFAULT;
+    }
+
+    w.&.key("poll");
+    w.&.begin_object();
+    w.&.key("question");
+    w.&.begin_object();
+    w.&.field_str("text", poll.question);
+    w.&.end_object();
+
+    w.&.key("answers");
+    w.&.begin_array();
+    mut i: usize = 0;
+    while i < poll.answers.len {
+        let ans: PollAnswerInput = poll.answers[i];
+        w.&.begin_object();
+        w.&.key("poll_media");
+        w.&.begin_object();
+        w.&.field_str("text", ans.text);
+        if ans.emoji_id.len > 0 or ans.emoji_name.len > 0 {
+            w.&.key("emoji");
+            w.&.begin_object();
+            if ans.emoji_id.len > 0 {
+                w.&.field_str("id", ans.emoji_id);
+            }
+            if ans.emoji_name.len > 0 {
+                w.&.field_str("name", ans.emoji_name);
+            }
+            w.&.end_object();
+        }
+        w.&.end_object();
+        w.&.end_object();
+        i = i + 1;
+    }
+    w.&.end_array();
+
+    w.&.field_u64("duration", @cast(u64, poll.duration_hours));
+    w.&.field_bool("allow_multiselect", poll.allow_multiselect);
+    w.&.field_u64("layout_type", @cast(u64, layout));
+    w.&.end_object();
+    return;
+}
+
+/// Builds a complete message JSON body with optional `content` and validated `poll`.
+pub proc build_poll_message_body(content: str, poll: PollCreate): DiscordErr!String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    if content.len > 0 {
+        w.field_str("content", content);
+    }
+    try write_poll_json(&mut w, poll);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Poll Paths & Voters Parser ===
+
+/// Builds `GET /channels/{cid}/polls/{mid}/answers/{answer_id}[?after=...&limit=N]`.
+pub proc path_poll_answer_voters(channel_id: str, message_id: str, answer_id: u32, after: str, limit: u32): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/polls/");
+    p.push_str(message_id);
+    p.push_str("/answers/");
+    p.push_u64(@cast(u64, answer_id));
+    mut has_q: bool = false;
+    if after.len > 0 {
+        p.push_str("?after=");
+        p.push_str(after);
+        has_q = true;
+    }
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > POLL_MAX_VOTERS_LIMIT {
+            lim = POLL_MAX_VOTERS_LIMIT;
+        }
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+        }
+        p.push_str("limit=");
+        p.push_u64(@cast(u64, lim));
+    }
+    return p;
+}
+
+/// Builds `POST /channels/{cid}/polls/{mid}/expire`.
+pub proc path_poll_expire(channel_id: str, message_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/polls/");
+    p.push_str(message_id);
+    p.push_str("/expire");
+    return p;
+}
+
+pub struct PollVoter {
+    pub id: String;
+    pub username: String;
+}
+
+pub proc (v: &mut PollVoter) deinit(): void {
+    v.&.id.deinit();
+    v.&.username.deinit();
+}
+
+pub struct PollVotersPage {
+    pub users: Vec(PollVoter);
+}
+
+pub proc (page: &mut PollVotersPage) deinit(): void {
+    mut i: usize = 0;
+    while i < page.&.users.len() {
+        let sl = page.&.users.as_mut_slice();
+        sl[i].deinit();
+        i = i + 1;
+    }
+    page.&.users.deinit();
+}
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+/// Parses a `GET /channels/{cid}/polls/{mid}/answers/{aid}` JSON response (`{"users":[...]}`).
+pub proc parse_poll_voters(json_body: str): DiscordErr!PollVotersPage {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    mut users: Vec(PollVoter) = Vec(PollVoter).init();
+    let arr_opt = root.get("users");
+    if arr_opt.is_some() {
+        let arr: jv.JsonValue = arr_opt.unwrap();
+        if arr.is_array() {
+            let n: usize = arr.len();
+            mut i: usize = 0;
+            while i < n {
+                let el_opt = arr.at(i);
+                if el_opt.is_some() {
+                    let el: jv.JsonValue = el_opt.unwrap();
+                    if el.is_object() {
+                        users.push(PollVoter {
+                                .id = String.from_str(opt_str(el, "id")),
+                                .username = String.from_str(opt_str(el, "username")),
+                        });
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return PollVotersPage { .users = users };
+}
+
+// === Polls REST Calls ===
+
+pub proc send_poll(client: RestClient, channel_id: str, content: str, poll: PollCreate): DiscordErr!SentMessage {
+    mut path: String = path_channel_messages(channel_id);
+    defer path.deinit();
+    mut body: String = try build_poll_message_body(content, poll);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.post(path.as_str(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sent_message(resp.body.as_str());
+}
+
+pub proc get_poll_answer_voters(client: RestClient, channel_id: str, message_id: str, answer_id: u32, after: str, limit: u32): DiscordErr!PollVotersPage {
+    mut path: String = path_poll_answer_voters(channel_id, message_id, answer_id, after, limit);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_poll_voters(resp.body.as_str());
+}
+
+pub proc end_poll(client: RestClient, channel_id: str, message_id: str): DiscordErr!SentMessage {
+    mut path: String = path_poll_expire(channel_id, message_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.post(path.as_str(), "");
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_sent_message(resp.body.as_str());
+}

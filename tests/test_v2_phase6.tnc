@@ -1,0 +1,149 @@
+//! Phase 6 (v0.2.0) built-in `#test` suite for tinocord:
+//! Full Reactions (normal + super reactions) and Polls API (`src/polls.tnc`).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.polls as pl;
+import ..src.polls : PollAnswerInput, PollCreate, PollVotersPage, REACTION_BURST, POLL_LAYOUT_DEFAULT, POLL_MAX_DURATION_HOURS;
+
+proc poll_fails(poll: PollCreate): bool {
+    pl.validate_poll(poll) catch {
+        return true;
+    };
+    return false;
+}
+
+#test "v2 phase6: reaction emoji encoding and CRUD/super-reaction paths"
+proc test_reaction_paths(): void {
+    mut p_own: String = pl.path_reaction_own("10", "20", "fire:999");
+    defer p_own.deinit();
+    @assert(s.eq(p_own.as_str(), "/channels/10/messages/20/reactions/fire%3A999/@me"));
+
+    mut p_user: String = pl.path_reaction_user("10", "20", "ok", "777");
+    defer p_user.deinit();
+    @assert(s.eq(p_user.as_str(), "/channels/10/messages/20/reactions/ok/777"));
+
+    mut p_burst: String = pl.path_reaction_users("10", "20", "star", REACTION_BURST, "500", 250);
+    defer p_burst.deinit();
+    @assert(s.eq(p_burst.as_str(), "/channels/10/messages/20/reactions/star?type=1&after=500&limit=100"));
+
+    mut p_all: String = pl.path_reactions_all("10", "20");
+    defer p_all.deinit();
+    @assert(s.eq(p_all.as_str(), "/channels/10/messages/20/reactions"));
+}
+
+#test "v2 phase6: Poll builder serialization with text, unicode, and custom emoji answers"
+proc test_poll_builder(): void {
+    mut answers: [3]PollAnswerInput = [
+        PollAnswerInput.text_only("Tinoc"),
+        PollAnswerInput.with_unicode_emoji("Zig", "⚡"),
+        PollAnswerInput.with_custom_emoji("Rust", "123456", "crab"),
+    ];
+    let poll: PollCreate = PollCreate {
+        .question = "Best systems language?",
+        .answers = answers[0..3],
+        .duration_hours = 24,
+        .allow_multiselect = true,
+        .layout_type = POLL_LAYOUT_DEFAULT,
+    };
+
+    mut body: String = pl.build_poll_message_body("Vote now!", poll) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"content\":\"Vote now!\""));
+    @assert(s.contains(body.as_str(), "\"question\":{\"text\":\"Best systems language?\"}"));
+    @assert(s.contains(body.as_str(), "\"duration\":24"));
+    @assert(s.contains(body.as_str(), "\"allow_multiselect\":true"));
+    @assert(s.contains(body.as_str(), "\"layout_type\":1"));
+    @assert(s.contains(body.as_str(), "\"id\":\"123456\",\"name\":\"crab\""));
+}
+
+#test "v2 phase6: Poll validation enforces 300-char question, 1..10 answers, 55-char answer, 1..768h"
+proc test_poll_validation(): void {
+    mut ok_ans: [1]PollAnswerInput = [PollAnswerInput.text_only("Yes")];
+
+    // Duration bounds (0 fails, 768 passes, 769 fails)
+    @assert(poll_fails(PollCreate {
+            .question = "Q?",
+            .answers = ok_ans[0..1],
+            .duration_hours = 0,
+            .allow_multiselect = false,
+            .layout_type = 1,
+    }));
+    @assert(!poll_fails(PollCreate {
+            .question = "Q?",
+            .answers = ok_ans[0..1],
+            .duration_hours = POLL_MAX_DURATION_HOURS,
+            .allow_multiselect = false,
+            .layout_type = 1,
+    }));
+    @assert(poll_fails(PollCreate {
+            .question = "Q?",
+            .answers = ok_ans[0..1],
+            .duration_hours = POLL_MAX_DURATION_HOURS + 1,
+            .allow_multiselect = false,
+            .layout_type = 1,
+    }));
+
+    // 56-char answer must fail
+    mut long_a: String = String.with_capacity(56);
+    defer long_a.deinit();
+    mut i: usize = 0;
+    while i < 56 {
+        long_a.push_byte(97);
+        i = i + 1;
+    }
+    mut bad_ans: [1]PollAnswerInput = [PollAnswerInput.text_only(long_a.as_str())];
+    @assert(poll_fails(PollCreate {
+            .question = "Q?",
+            .answers = bad_ans[0..1],
+            .duration_hours = 24,
+            .allow_multiselect = false,
+            .layout_type = 1,
+    }));
+
+    // 11 answers must fail
+    mut eleven: [11]PollAnswerInput = [
+        PollAnswerInput.text_only("1"),
+        PollAnswerInput.text_only("2"),
+        PollAnswerInput.text_only("3"),
+        PollAnswerInput.text_only("4"),
+        PollAnswerInput.text_only("5"),
+        PollAnswerInput.text_only("6"),
+        PollAnswerInput.text_only("7"),
+        PollAnswerInput.text_only("8"),
+        PollAnswerInput.text_only("9"),
+        PollAnswerInput.text_only("10"),
+        PollAnswerInput.text_only("11"),
+    ];
+    @assert(poll_fails(PollCreate {
+            .question = "Q?",
+            .answers = eleven[0..11],
+            .duration_hours = 24,
+            .allow_multiselect = false,
+            .layout_type = 1,
+    }));
+}
+
+#test "v2 phase6: Poll answer voters path, expire path, and voters JSON parser"
+proc test_poll_voters_and_expire(): void {
+    mut pv: String = pl.path_poll_answer_voters("10", "20", 2, "500", 200);
+    defer pv.deinit();
+    @assert(s.eq(pv.as_str(), "/channels/10/polls/20/answers/2?after=500&limit=100"));
+
+    mut pe: String = pl.path_poll_expire("10", "20");
+    defer pe.deinit();
+    @assert(s.eq(pe.as_str(), "/channels/10/polls/20/expire"));
+
+    let raw: str = "{\"users\":[{\"id\":\"111\",\"username\":\"alice\"},{\"id\":\"222\",\"username\":\"bob\"}]}";
+    mut page: PollVotersPage = pl.parse_poll_voters(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer page.deinit();
+    @assert(page.users.len() == 2);
+    @assert(s.eq(page.users.at(0).id.as_str(), "111"));
+    @assert(s.eq(page.users.at(1).username.as_str(), "bob"));
+}
