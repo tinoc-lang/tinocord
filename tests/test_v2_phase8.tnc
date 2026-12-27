@@ -1,0 +1,112 @@
+//! Phase 8 (v0.2.0) built-in `#test` suite for tinocord:
+//! Threads & Forum/Media Posts (`src/threads.tnc`).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.flags : CHANNEL_PUBLIC_THREAD, CHANNEL_PRIVATE_THREAD;
+import ..src.patch : PatchBool, PatchU64;
+import ..src.threads as th;
+import ..src.threads : ThreadInfo, StartThreadFromMessageOptions, StartThreadOptions, StartForumPostOptions, ModifyThreadOptions, ARCHIVE_24H, ARCHIVE_7D;
+
+proc forum_post_fails(opts: StartForumPostOptions): bool {
+    mut b: String = th.build_start_forum_post_body(opts) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+#test "v2 phase8: start thread from message, standalone public/private threads, and archive duration validation"
+proc test_start_threads(): void {
+    @assert(th.is_valid_archive_duration(60));
+    @assert(th.is_valid_archive_duration(1440));
+    @assert(th.is_valid_archive_duration(4320));
+    @assert(th.is_valid_archive_duration(10080));
+    @assert(!th.is_valid_archive_duration(999));
+
+    mut msg_t: String = th.build_start_thread_from_message_body(StartThreadFromMessageOptions {
+            .name = "Bug #42 Discussion",
+            .auto_archive_duration = ARCHIVE_24H,
+            .rate_limit_per_user = 5,
+    }) catch {
+        @assert(false);
+        return;
+    };
+    defer msg_t.deinit();
+    @assert(s.contains(msg_t.as_str(), "\"name\":\"Bug #42 Discussion\""));
+    @assert(s.contains(msg_t.as_str(), "\"auto_archive_duration\":1440"));
+    @assert(s.contains(msg_t.as_str(), "\"rate_limit_per_user\":5"));
+
+    mut priv_t: String = th.build_start_thread_body(StartThreadOptions.private_thread("Mod Review", false)) catch {
+        @assert(false);
+        return;
+    };
+    defer priv_t.deinit();
+    @assert(s.contains(priv_t.as_str(), "\"type\":12"));
+    @assert(s.contains(priv_t.as_str(), "\"invitable\":false"));
+}
+
+#test "v2 phase8: Forum/Media post with applied_tags (max 5) and tri-state thread edit"
+proc test_forum_post_and_modify(): void {
+    mut tags: [2]str = ["1001", "1002"];
+    mut opts: StartForumPostOptions = StartForumPostOptions.simple("Release v0.2.0", "Changelog inside!");
+    opts.applied_tags = tags[0..2];
+    opts.auto_archive_duration = ARCHIVE_7D;
+
+    mut body: String = th.build_start_forum_post_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"name\":\"Release v0.2.0\""));
+    @assert(s.contains(body.as_str(), "\"message\":{\"content\":\"Changelog inside!\"}"));
+    @assert(s.contains(body.as_str(), "\"applied_tags\":[\"1001\",\"1002\"]"));
+
+    // 6 tags must fail
+    mut six_tags: [6]str = ["1", "2", "3", "4", "5", "6"];
+    mut bad_opts: StartForumPostOptions = StartForumPostOptions.simple("Too many", "hi");
+    bad_opts.applied_tags = six_tags[0..6];
+    @assert(forum_post_fails(bad_opts));
+
+    // Tri-state ModifyThreadOptions
+    mut mod_opts: ModifyThreadOptions = ModifyThreadOptions.empty();
+    mod_opts.archived = PatchBool.of(true);
+    mod_opts.locked = PatchBool.of(true);
+    mod_opts.auto_archive_duration = PatchU64.of(@cast(u64, ARCHIVE_24H));
+    mut mbody: String = th.build_modify_thread_body(mod_opts) catch {
+        @assert(false);
+        return;
+    };
+    defer mbody.deinit();
+    @assert(s.contains(mbody.as_str(), "\"archived\":true"));
+    @assert(s.contains(mbody.as_str(), "\"locked\":true"));
+    @assert(s.contains(mbody.as_str(), "\"auto_archive_duration\":1440"));
+}
+
+#test "v2 phase8: thread paths and ThreadInfo parser"
+proc test_thread_paths_and_parser(): void {
+    mut p1: String = th.path_start_thread_from_message("10", "20");
+    defer p1.deinit();
+    @assert(s.eq(p1.as_str(), "/channels/10/messages/20/threads"));
+
+    mut p2: String = th.path_thread_members("99", true, "500", 50);
+    defer p2.deinit();
+    @assert(s.eq(p2.as_str(), "/channels/99/thread-members?with_member=true&after=500&limit=50"));
+
+    mut p3: String = th.path_archived_public_threads("10", "2026-12-27T00:00:00Z", 25);
+    defer p3.deinit();
+    @assert(s.eq(p3.as_str(), "/channels/10/threads/archived/public?before=2026-12-27T00%3A00%3A00Z&limit=25"));
+
+    let raw: str = "{\"id\":\"700\",\"parent_id\":\"10\",\"owner_id\":\"42\",\"name\":\"Help Thread\",\"type\":11,\"message_count\":12,\"member_count\":4,\"thread_metadata\":{\"archived\":false,\"locked\":false,\"auto_archive_duration\":1440,\"archive_timestamp\":\"2026-12-27T12:00:00Z\"}}";
+    mut info: ThreadInfo = th.parse_thread(raw) catch {
+        @assert(false);
+        return;
+    };
+    defer info.deinit();
+    @assert(s.eq(info.id.as_str(), "700"));
+    @assert(info.kind == CHANNEL_PUBLIC_THREAD);
+    @assert(info.kind != CHANNEL_PRIVATE_THREAD);
+    @assert(info.message_count == 12);
+    @assert(!info.meta.archived);
+    @assert(info.meta.auto_archive_duration == 1440);
+}

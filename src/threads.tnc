@@ -1,0 +1,553 @@
+//! Discord API v10 Threads & Forum/Media Posts (`tinocord.threads`).
+//!
+//! Covers creating threads from messages, standalone public/private threads,
+//! Forum/Media posts with `applied_tags` (up to 5), tri-state thread edits
+//! (`archived`, `locked`, `auto_archive_duration`), thread membership, and
+//! active/archived thread listing.
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.encoding.url as url_enc;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .flags : CHANNEL_PUBLIC_THREAD, CHANNEL_PRIVATE_THREAD, is_thread_channel_type;
+import .patch : PatchStr, PatchBool, PatchU64, write_patch_str, write_patch_bool, write_patch_u64;
+import .channels : MAX_SLOWMODE_SECONDS;
+import .rest : RestClient, HttpResponse, RequestOptions, utf8_char_count, map_http_status_err;
+
+// Auto-archive duration presets (minutes)
+pub const ARCHIVE_1H: u32 = 60;
+pub const ARCHIVE_24H: u32 = 1440;
+pub const ARCHIVE_3D: u32 = 4320;
+pub const ARCHIVE_7D: u32 = 10080;
+
+pub const MAX_THREAD_NAME_LEN: usize = 100;
+pub const MAX_APPLIED_TAGS: usize = 5;
+
+const EMPTY_TAGS: [1]str = [""];
+
+/// Returns `true` if `minutes` is `0` (omit/default) or a valid Discord auto-archive preset.
+pub proc is_valid_archive_duration(minutes: u32): bool {
+    return minutes == 0 or minutes == ARCHIVE_1H or minutes == ARCHIVE_24H or minutes == ARCHIVE_3D or minutes == ARCHIVE_7D;
+}
+
+// === Models ===
+
+pub struct ThreadMetadata {
+    pub archived: bool;
+    pub locked: bool;
+    pub auto_archive_duration: i64;
+    pub archive_timestamp: String;
+}
+
+pub proc (m: &mut ThreadMetadata) deinit(): void {
+    m.&.archive_timestamp.deinit();
+}
+
+pub struct ThreadInfo {
+    pub id: String;
+    pub parent_id: String;
+    pub owner_id: String;
+    pub name: String;
+    pub kind: u8;
+    pub message_count: i64;
+    pub member_count: i64;
+    pub meta: ThreadMetadata;
+}
+
+pub proc (t: &mut ThreadInfo) deinit(): void {
+    t.&.id.deinit();
+    t.&.parent_id.deinit();
+    t.&.owner_id.deinit();
+    t.&.name.deinit();
+    t.&.meta.deinit();
+}
+
+// === Path Builders ===
+
+pub proc path_start_thread_from_message(channel_id: str, message_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/messages/");
+    p.push_str(message_id);
+    p.push_str("/threads");
+    return p;
+}
+
+pub proc path_channel_threads(channel_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/threads");
+    return p;
+}
+
+pub proc path_thread_member_me(thread_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(thread_id);
+    p.push_str("/thread-members/@me");
+    return p;
+}
+
+pub proc path_thread_member(thread_id: str, user_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(thread_id);
+    p.push_str("/thread-members/");
+    p.push_str(user_id);
+    return p;
+}
+
+pub proc path_thread_members(thread_id: str, with_member: bool, after: str, limit: u32): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(thread_id);
+    p.push_str("/thread-members");
+    mut has_q: bool = false;
+    if with_member {
+        p.push_str("?with_member=true");
+        has_q = true;
+    }
+    if after.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+            has_q = true;
+        }
+        p.push_str("after=");
+        p.push_str(after);
+    }
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > 100 {
+            lim = 100;
+        }
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+        }
+        p.push_str("limit=");
+        p.push_u64(@cast(u64, lim));
+    }
+    return p;
+}
+
+pub proc path_guild_active_threads(guild_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/threads/active");
+    return p;
+}
+
+proc append_archived_query(p: &mut String, before_iso: str, limit: u32): void {
+    mut has_q: bool = false;
+    if before_iso.len > 0 {
+        mut enc: String = url_enc.encode_component(before_iso);
+        defer enc.deinit();
+        p.&.push_str("?before=");
+        p.&.push_str(enc.as_str());
+        has_q = true;
+    }
+    if limit > 0 {
+        if has_q {
+            p.&.push_byte(38);
+        } else {
+            p.&.push_byte(63);
+        }
+        p.&.push_str("limit=");
+        p.&.push_u64(@cast(u64, limit));
+    }
+}
+
+pub proc path_archived_public_threads(channel_id: str, before_iso: str, limit: u32): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/threads/archived/public");
+    append_archived_query(&mut p, before_iso, limit);
+    return p;
+}
+
+pub proc path_archived_private_threads(channel_id: str, before_iso: str, limit: u32): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/threads/archived/private");
+    append_archived_query(&mut p, before_iso, limit);
+    return p;
+}
+
+pub proc path_joined_private_threads(channel_id: str, before_id: str, limit: u32): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    p.push_str("/users/@me/threads/archived/private");
+    append_archived_query(&mut p, before_id, limit);
+    return p;
+}
+
+// === Payload Builders ===
+
+pub struct StartThreadFromMessageOptions {
+    pub name: str;
+    pub auto_archive_duration: u32;
+    pub rate_limit_per_user: u32;
+}
+
+pub proc build_start_thread_from_message_body(opts: StartThreadFromMessageOptions): DiscordErr!String {
+    let n_len: usize = utf8_char_count(opts.name);
+    if n_len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if n_len > MAX_THREAD_NAME_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if !is_valid_archive_duration(opts.auto_archive_duration) or opts.rate_limit_per_user > MAX_SLOWMODE_SECONDS {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("name", opts.name);
+    if opts.auto_archive_duration > 0 {
+        w.field_u64("auto_archive_duration", @cast(u64, opts.auto_archive_duration));
+    }
+    if opts.rate_limit_per_user > 0 {
+        w.field_u64("rate_limit_per_user", @cast(u64, opts.rate_limit_per_user));
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+pub struct StartThreadOptions {
+    pub name: str;
+    pub thread_type: u8;
+    pub auto_archive_duration: u32;
+    pub invitable: bool;
+    pub rate_limit_per_user: u32;
+}
+
+pub proc StartThreadOptions.public_thread(name: str): StartThreadOptions {
+    return StartThreadOptions {
+        .name = name,
+        .thread_type = CHANNEL_PUBLIC_THREAD,
+        .auto_archive_duration = ARCHIVE_24H,
+        .invitable = true,
+        .rate_limit_per_user = 0,
+    };
+}
+
+pub proc StartThreadOptions.private_thread(name: str, invitable: bool): StartThreadOptions {
+    return StartThreadOptions {
+        .name = name,
+        .thread_type = CHANNEL_PRIVATE_THREAD,
+        .auto_archive_duration = ARCHIVE_24H,
+        .invitable = invitable,
+        .rate_limit_per_user = 0,
+    };
+}
+
+pub proc build_start_thread_body(opts: StartThreadOptions): DiscordErr!String {
+    let n_len: usize = utf8_char_count(opts.name);
+    if n_len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if n_len > MAX_THREAD_NAME_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if !is_thread_channel_type(opts.thread_type) or !is_valid_archive_duration(opts.auto_archive_duration) or opts.rate_limit_per_user > MAX_SLOWMODE_SECONDS {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("name", opts.name);
+    w.field_u64("type", @cast(u64, opts.thread_type));
+    if opts.auto_archive_duration > 0 {
+        w.field_u64("auto_archive_duration", @cast(u64, opts.auto_archive_duration));
+    }
+    if opts.thread_type == CHANNEL_PRIVATE_THREAD {
+        w.field_bool("invitable", opts.invitable);
+    }
+    if opts.rate_limit_per_user > 0 {
+        w.field_u64("rate_limit_per_user", @cast(u64, opts.rate_limit_per_user));
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Options for creating a post in a Forum or Media channel (`POST /channels/{id}/threads`).
+pub struct StartForumPostOptions {
+    pub name: str;
+    pub message_content: str;
+    pub auto_archive_duration: u32;
+    pub rate_limit_per_user: u32;
+    pub applied_tags: []str;
+}
+
+pub proc StartForumPostOptions.simple(name: str, message_content: str): StartForumPostOptions {
+    return StartForumPostOptions {
+        .name = name,
+        .message_content = message_content,
+        .auto_archive_duration = ARCHIVE_24H,
+        .rate_limit_per_user = 0,
+        .applied_tags = EMPTY_TAGS[0..0],
+    };
+}
+
+pub proc build_start_forum_post_body(opts: StartForumPostOptions): DiscordErr!String {
+    let n_len: usize = utf8_char_count(opts.name);
+    if n_len == 0 or opts.message_content.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if n_len > MAX_THREAD_NAME_LEN or opts.applied_tags.len > MAX_APPLIED_TAGS {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if !is_valid_archive_duration(opts.auto_archive_duration) or opts.rate_limit_per_user > MAX_SLOWMODE_SECONDS {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("name", opts.name);
+    if opts.auto_archive_duration > 0 {
+        w.field_u64("auto_archive_duration", @cast(u64, opts.auto_archive_duration));
+    }
+    if opts.rate_limit_per_user > 0 {
+        w.field_u64("rate_limit_per_user", @cast(u64, opts.rate_limit_per_user));
+    }
+    w.key("message");
+    w.begin_object();
+    w.field_str("content", opts.message_content);
+    w.end_object();
+    if opts.applied_tags.len > 0 {
+        w.key("applied_tags");
+        w.begin_array();
+        mut i: usize = 0;
+        while i < opts.applied_tags.len {
+            w.val_str(opts.applied_tags[i]);
+            i = i + 1;
+        }
+        w.end_array();
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Tri-state options for modifying a thread (`PATCH /channels/{thread_id}`).
+pub struct ModifyThreadOptions {
+    pub name: PatchStr;
+    pub archived: PatchBool;
+    pub locked: PatchBool;
+    pub invitable: PatchBool;
+    pub auto_archive_duration: PatchU64;
+    pub rate_limit_per_user: PatchU64;
+}
+
+pub proc ModifyThreadOptions.empty(): ModifyThreadOptions {
+    return ModifyThreadOptions {
+        .name = PatchStr.unset(),
+        .archived = PatchBool.unset(),
+        .locked = PatchBool.unset(),
+        .invitable = PatchBool.unset(),
+        .auto_archive_duration = PatchU64.unset(),
+        .rate_limit_per_user = PatchU64.unset(),
+    };
+}
+
+pub proc build_modify_thread_body(opts: ModifyThreadOptions): DiscordErr!String {
+    if opts.name.is_value() {
+        let n_len: usize = utf8_char_count(opts.name.value);
+        if n_len == 0 {
+            return DiscordErr.InvalidArgument;
+        }
+        if n_len > MAX_THREAD_NAME_LEN {
+            return DiscordErr.PayloadTooLarge;
+        }
+    }
+    if opts.auto_archive_duration.is_value() and !is_valid_archive_duration(@cast(u32, opts.auto_archive_duration.value)) {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    write_patch_str(&mut w, "name", opts.name);
+    write_patch_bool(&mut w, "archived", opts.archived);
+    write_patch_bool(&mut w, "locked", opts.locked);
+    write_patch_bool(&mut w, "invitable", opts.invitable);
+    write_patch_u64(&mut w, "auto_archive_duration", opts.auto_archive_duration);
+    write_patch_u64(&mut w, "rate_limit_per_user", opts.rate_limit_per_user);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Parser ===
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+proc opt_i64(obj: jv.JsonValue, key: str, def_val: i64): i64 {
+    let v = obj.get_i64(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return def_val;
+}
+
+proc opt_bool(obj: jv.JsonValue, key: str): bool {
+    let v = obj.get_bool(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return false;
+}
+
+/// Parses a Discord Thread channel JSON response into `ThreadInfo`.
+pub proc parse_thread(json_body: str): DiscordErr!ThreadInfo {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    mut archived: bool = false;
+    mut locked: bool = false;
+    mut dur: i64 = 0;
+    mut arch_ts: str = "";
+
+    let m_opt = root.get("thread_metadata");
+    if m_opt.is_some() {
+        let m: jv.JsonValue = m_opt.unwrap();
+        if m.is_object() {
+            archived = opt_bool(m, "archived");
+            locked = opt_bool(m, "locked");
+            dur = opt_i64(m, "auto_archive_duration", 0);
+            arch_ts = opt_str(m, "archive_timestamp");
+        }
+    }
+
+    return ThreadInfo {
+        .id = String.from_str(opt_str(root, "id")),
+        .parent_id = String.from_str(opt_str(root, "parent_id")),
+        .owner_id = String.from_str(opt_str(root, "owner_id")),
+        .name = String.from_str(opt_str(root, "name")),
+        .kind = @cast(u8, opt_i64(root, "type", 11)),
+        .message_count = opt_i64(root, "message_count", 0),
+        .member_count = opt_i64(root, "member_count", 0),
+        .meta = ThreadMetadata {
+            .archived = archived,
+            .locked = locked,
+            .auto_archive_duration = dur,
+            .archive_timestamp = String.from_str(arch_ts),
+        },
+    };
+}
+
+// === REST Calls ===
+
+pub proc start_thread_from_message(client: RestClient, channel_id: str, message_id: str, opts: StartThreadFromMessageOptions, audit_reason: str): DiscordErr!ThreadInfo {
+    mut path: String = path_start_thread_from_message(channel_id, message_id);
+    defer path.deinit();
+    mut body: String = try build_start_thread_from_message_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_thread(resp.body.as_str());
+}
+
+pub proc start_thread(client: RestClient, channel_id: str, opts: StartThreadOptions, audit_reason: str): DiscordErr!ThreadInfo {
+    mut path: String = path_channel_threads(channel_id);
+    defer path.deinit();
+    mut body: String = try build_start_thread_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_thread(resp.body.as_str());
+}
+
+pub proc start_forum_post(client: RestClient, channel_id: str, opts: StartForumPostOptions, audit_reason: str): DiscordErr!ThreadInfo {
+    mut path: String = path_channel_threads(channel_id);
+    defer path.deinit();
+    mut body: String = try build_start_forum_post_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_thread(resp.body.as_str());
+}
+
+pub proc modify_thread(client: RestClient, thread_id: str, opts: ModifyThreadOptions, audit_reason: str): DiscordErr!ThreadInfo {
+    mut path: String = String.from_str("/channels/");
+    defer path.deinit();
+    path.push_str(thread_id);
+    mut body: String = try build_modify_thread_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_thread(resp.body.as_str());
+}
+
+pub proc join_thread(client: RestClient, thread_id: str): DiscordErr!void {
+    mut path: String = path_thread_member_me(thread_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.put(path.as_str(), "");
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc leave_thread(client: RestClient, thread_id: str): DiscordErr!void {
+    mut path: String = path_thread_member_me(thread_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc add_thread_member(client: RestClient, thread_id: str, user_id: str): DiscordErr!void {
+    mut path: String = path_thread_member(thread_id, user_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.put(path.as_str(), "");
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc remove_thread_member(client: RestClient, thread_id: str, user_id: str): DiscordErr!void {
+    mut path: String = path_thread_member(thread_id, user_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.delete(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
