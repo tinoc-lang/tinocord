@@ -223,8 +223,8 @@ pub proc build_help_embed(page_raw: u32, prefix: str): Embed {
     } else if page == 3 {
         e.set_title("TinoGuard Help — Channels, Permissions & Threads (M3)");
         e.set_description("Exercises Phases 1, 7, and 8: 64-bit permission math, overwrites, invites, and Forum/Media threads.");
-        e.add_field("Channels & Invites (Upcoming M3)", "`!chinfo`, `!mkchan`, `!editchan`, `!lock`, `!unlock`, `!invite`, `!dm`, `!permcheck`", false);
-        e.add_field("Threads & Forums (Upcoming M3)", "`!thread`, `!forumpost`, `!archive`, `!lockthread`, `!jointhread`, `!addmember`", false);
+        e.add_field("Channels & Invites (Live in M3)", "`!chinfo`, `/chinfo`, `!mkchan`, `!editchan`, `!delchan`, `!lock`, `!unlock`, `!invite`, `!inviteinfo`, `!delinvite`, `!dm`, `!permcheck`", false);
+        e.add_field("Threads & Forums (Live in M3)", "`!thread`, `!forumpost`, `!archive`, `!lockthread`, `!renamethread`, `!jointhread`, `!leavethread`, `!addmember`, `!rmmember`", false);
     } else {
         e.set_title("TinoGuard Help — Guilds, Moderation, Expressions & Self-Test (M4-M5)");
         e.set_description("Exercises Phases 2, 9, and 10: gradient roles, bulk-ban, Audit Logs, AutoMod, Scheduled Events, Emojis & Stickers.");

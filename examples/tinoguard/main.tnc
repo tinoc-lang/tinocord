@@ -43,6 +43,10 @@ import .parser : ParsedCommand, ParsedButtonId;
 import .ui;
 import .mod_messages as m_msg;
 import .mod_polls as m_poll;
+import .mod_channels as m_ch;
+import .mod_threads as m_th;
+import ...src.channels as ch_mod;
+import ...src.channels : ChannelInfo;
 import ...src.polls as polls;
 import ...src.polls : PollAnswerInput, PollCreate, POLL_LAYOUT_DEFAULT;
 
@@ -382,6 +386,46 @@ proc on_message(rest: RestClient, msg: &MessageEvent): void {
         m_poll.handle_clearreacts(rest, &mut G_STATE_PTR.*, msg, &pc);
     } else if s.eq(cmd, "superreacts") {
         m_poll.handle_superreacts(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "chinfo") {
+        m_ch.handle_chinfo(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "mkchan") {
+        m_ch.handle_mkchan(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "editchan") {
+        m_ch.handle_editchan(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "delchan") {
+        m_ch.handle_delchan_request(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "lock") {
+        m_ch.handle_lock(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "unlock") {
+        m_ch.handle_lock(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "invite") {
+        m_ch.handle_invite(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "inviteinfo") {
+        m_ch.handle_inviteinfo(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "delinvite") {
+        m_ch.handle_delinvite(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "dm") {
+        m_ch.handle_dm(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "permcheck") {
+        m_ch.handle_permcheck(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "thread") {
+        m_th.handle_thread(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "forumpost") {
+        m_th.handle_forumpost(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "archive") {
+        m_th.handle_archive_thread(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "lockthread") {
+        m_th.handle_lock_thread(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "renamethread") {
+        m_th.handle_rename_thread(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "jointhread") {
+        m_th.handle_thread_membership_self(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "leavethread") {
+        m_th.handle_thread_membership_self(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "addmember") {
+        m_th.handle_thread_member_user(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "rmmember") {
+        m_th.handle_thread_member_user(rest, &mut G_STATE_PTR.*, msg, &pc, true);
     }
 }
 
@@ -452,6 +496,27 @@ proc handle_button_click(rest: RestClient, interaction: &InteractionEvent): void
         G_STATE_PTR.*.consume_confirm(u_idx);
 
         if s.eq(bid.action.as_str(), "yes") {
+            if s.eq(kind_copy.as_str(), "delchan") {
+                mut del_name: String = m_ch.execute_confirmed_delchan(rest, &mut G_STATE_PTR.*, target_copy.as_str(), reason_copy.as_str()) catch {
+                    mut err_e: Embed = ui.embed_error("Delete Channel Failed", "Discord rejected channel deletion (check `MANAGE_CHANNELS`).");
+                    defer err_e.deinit();
+                    ui.update_interaction_embed_clear_components(rest, interaction, &err_e) catch {};
+                    return;
+                };
+                defer del_name.deinit();
+                mut desc: String = String.from_str("Deleted channel `#");
+                desc.push_str(del_name.as_str());
+                desc.push_str("` by <@");
+                desc.push_str(interaction.&.user_id.as_str());
+                desc.push_str(">.");
+                defer desc.deinit();
+                mut ok_e: Embed = ui.embed_success("Channel Deleted", desc.as_str());
+                defer ok_e.deinit();
+                ui.update_interaction_embed_clear_components(rest, interaction, &ok_e) catch {
+                    G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+                };
+                return;
+            }
             if s.eq(kind_copy.as_str(), "purge") {
                 let deleted: usize = m_msg.execute_confirmed_purge(rest, &mut G_STATE_PTR.*, ch_copy.as_str(), target_copy.as_str(), reason_copy.as_str()) catch {
                     mut err_e: Embed = ui.embed_error("Bulk-Delete Failed", "Discord rejected the bulk-delete request (check `MANAGE_MESSAGES` or message ages).");
@@ -595,6 +660,21 @@ proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
         return;
     }
 
+    if s.eq(name, "chinfo") {
+        mut info: ChannelInfo = ch_mod.get_channel(rest, interaction.&.channel_id.as_str()) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            ix.reply_interaction(rest, interaction, "Could not fetch channel info.", true) catch {};
+            return;
+        };
+        defer info.deinit();
+        mut e: Embed = m_ch.build_channel_info_embed(&info);
+        defer e.deinit();
+        ix.reply_interaction_embed(rest, interaction, "", &e, false) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        };
+        return;
+    }
+
     ix.reply_interaction(rest, interaction, "Unknown slash command.", true) catch {};
 }
 
@@ -645,7 +725,15 @@ proc register_m1_commands(rest: RestClient, app_id: str, guild_id: str): void {
     };
     r5.deinit();
 
-    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll");
+    mut ch_cmd: SlashCommand = SlashCommand.init("chinfo", "Inspect current channel metadata and flags");
+    defer ch_cmd.deinit();
+    mut r6 = cmds.register_guild_command(rest, app_id, guild_id, &ch_cmd) catch {
+        io.println("[tinoguard] warning: could not register /chinfo");
+        return;
+    };
+    r6.deinit();
+
+    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll, /chinfo");
 }
 
 pub proc main(): i32 {

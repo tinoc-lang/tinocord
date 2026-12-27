@@ -1,0 +1,65 @@
+//! TinoGuard Milestone 3 built-in `#test` suite:
+//! Tests `examples/tinoguard/mod_channels.tnc` and `examples/tinoguard/mod_threads.tnc`.
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.permissions : Permissions, PERM_ADMINISTRATOR, PERM_PIN_MESSAGES, PERM_BYPASS_SLOWMODE, PERM_SEND_MESSAGES;
+import ..src.channels as ch_mod;
+import ..src.channels : ChannelInfo;
+import ..src.embed : Embed;
+import ..examples.tinoguard.mod_channels as m_ch;
+import ..examples.tinoguard.mod_threads as m_th;
+
+#test "tinoguard m3: channel type labels, name parser, and 64-bit permission formatter"
+proc test_m3_channel_helpers(): void {
+    @assert(s.eq(m_ch.channel_type_label(0), "Guild Text (0)"));
+    @assert(s.eq(m_ch.channel_type_label(15), "Forum (15)"));
+    @assert(s.eq(m_ch.channel_type_label(16), "Media (16)"));
+
+    @assert(m_ch.parse_channel_type_name("text") == 0);
+    @assert(m_ch.parse_channel_type_name("VOICE") == 2);
+    @assert(m_ch.parse_channel_type_name("forum") == 15);
+    @assert(m_ch.parse_channel_type_name("invalid") == -1);
+
+    let p: Permissions = Permissions.from_raw(PERM_SEND_MESSAGES | PERM_PIN_MESSAGES | PERM_BYPASS_SLOWMODE);
+    mut fmt: String = m_ch.format_key_permissions(p);
+    defer fmt.deinit();
+    @assert(s.contains(fmt.as_str(), "`SEND_MESSAGES`"));
+    @assert(s.contains(fmt.as_str(), "`PIN_MESSAGES`"));
+    @assert(s.contains(fmt.as_str(), "`BYPASS_SLOWMODE`"));
+    @assert(!s.contains(fmt.as_str(), "`ADMINISTRATOR`"));
+
+    let admin_p: Permissions = Permissions.from_raw(PERM_ADMINISTRATOR);
+    mut afmt: String = m_ch.format_key_permissions(admin_p);
+    defer afmt.deinit();
+    @assert(s.contains(afmt.as_str(), "`ADMINISTRATOR`"));
+}
+
+#test "tinoguard m3: channel info embed highlights Nov 2026 obfuscated flag"
+proc test_m3_channel_info_embed(): void {
+    let raw_json: str = "{\"id\":\"555\",\"type\":0,\"name\":\"hidden-channel\",\"topic\":\"Secret\",\"rate_limit_per_user\":10,\"nsfw\":false,\"flags\":131072}";
+    mut info: ChannelInfo = ch_mod.parse_channel(raw_json) catch {
+        @assert(false);
+        return;
+    };
+    defer info.deinit();
+
+    mut e: Embed = m_ch.build_channel_info_embed(&info);
+    defer e.deinit();
+    mut ej: String = e.to_json();
+    defer ej.deinit();
+    @assert(s.contains(ej.as_str(), "Channel: #hidden-channel"));
+    @assert(s.contains(ej.as_str(), "Yes (Hidden)"));
+    @assert(s.contains(ej.as_str(), "10s"));
+}
+
+#test "tinoguard m3: thread archive duration label parser"
+proc test_m3_thread_archive_labels(): void {
+    @assert(m_th.parse_archive_duration_label("1h") == 60);
+    @assert(m_th.parse_archive_duration_label("24h") == 1440);
+    @assert(m_th.parse_archive_duration_label("1d") == 1440);
+    @assert(m_th.parse_archive_duration_label("3d") == 4320);
+    @assert(m_th.parse_archive_duration_label("7d") == 10080);
+    @assert(m_th.parse_archive_duration_label("") == 1440);
+    @assert(m_th.parse_archive_duration_label("2h") == 0);
+}

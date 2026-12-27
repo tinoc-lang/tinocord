@@ -1,0 +1,423 @@
+//! TinoGuard Milestone 3 — Threads & Forum/Media Posts (`examples/tinoguard/mod_threads.tnc`).
+//!
+//! Live-tests `tinocord` v0.2.0 Phase 8:
+//! - `!thread "<name>" [--msg <message_id>] [--private] [--archive 1h|24h|3d|7d] [--slowmode <secs>] [--reason "..."]`
+//! - `!forumpost <#forum_channel> "<title>" "<message...>" [--tags id1,id2] [--archive 1h|24h|3d|7d] [--reason "..."]`
+//! - `!archive [thread_id] [--unarchive] [--reason "..."]`
+//! - `!lockthread [thread_id] [--unlock] [--reason "..."]`
+//! - `!renamethread "<new_name>" [--thread <id>] [--reason "..."]`
+//! - `!jointhread [thread_id]` / `!leavethread [thread_id]`
+//! - `!addmember <@user> [thread_id]` / `!rmmember <@user> [thread_id]`
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ...src.patch : PatchStr, PatchBool;
+import ...src.rest : RestClient;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.threads as th_mod;
+import ...src.threads : ARCHIVE_1H, ARCHIVE_24H, ARCHIVE_3D, ARCHIVE_7D, MAX_APPLIED_TAGS, ThreadInfo, StartThreadFromMessageOptions, StartThreadOptions, StartForumPostOptions, ModifyThreadOptions;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .mod_messages as m_msg;
+import .ui;
+
+// === Pure Helpers (Unit-Testable) ===
+
+/// Parses a human archive duration label (`"1h"`, `"24h"`, `"1d"`, `"3d"`, `"7d"`, or minutes)
+/// into one of Discord's valid archive durations (`60`, `1440`, `4320`, `10080`), or `0` if invalid.
+pub proc parse_archive_duration_label(raw: str): u32 {
+    let trimmed: str = s.trim(raw);
+    if trimmed.len == 0 or s.eq_ignore_ascii_case(trimmed, "24h") or s.eq_ignore_ascii_case(trimmed, "1d") or s.eq(trimmed, "1440") {
+        return ARCHIVE_24H;
+    }
+    if s.eq_ignore_ascii_case(trimmed, "1h") or s.eq(trimmed, "60") {
+        return ARCHIVE_1H;
+    }
+    if s.eq_ignore_ascii_case(trimmed, "3d") or s.eq(trimmed, "4320") {
+        return ARCHIVE_3D;
+    }
+    if s.eq_ignore_ascii_case(trimmed, "7d") or s.eq(trimmed, "10080") {
+        return ARCHIVE_7D;
+    }
+    return 0;
+}
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Command Handlers ===
+
+pub proc handle_thread(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Thread Name", "Usage: `!thread \"<name>\" [--msg <message_id>] [--private] [--archive 1h|24h|3d|7d] [--slowmode <secs>] [--reason \"...\"]`");
+        return;
+    }
+    mut name: String = pc.&.arg(0);
+    defer name.deinit();
+
+    mut arch_f: String = pc.&.get_flag("archive");
+    defer arch_f.deinit();
+    let arch_mins: u32 = parse_archive_duration_label(arch_f.as_str());
+    if arch_mins == 0 {
+        send_err(rest, st, ch_id, "Invalid Archive Duration", "Use `1h`, `24h`, `3d`, or `7d`.");
+        return;
+    }
+
+    mut slow_f: String = pc.&.get_flag("slowmode");
+    defer slow_f.deinit();
+    mut slow_secs: u32 = 0;
+    if slow_f.len() > 0 {
+        let sv: i64 = pr.parse_u64_str(slow_f.as_str());
+        if sv >= 0 and sv <= 21600 {
+            slow_secs = @cast(u32, sv);
+        }
+    }
+
+    mut reason: String = pc.&.reason_or("Thread created via TinoGuard !thread");
+    defer reason.deinit();
+
+    mut msg_flag: String = pc.&.get_flag("msg");
+    defer msg_flag.deinit();
+
+    if msg_flag.len() > 0 {
+        mut mid: String = pr.extract_snowflake_id(msg_flag.as_str());
+        defer mid.deinit();
+        if mid.len() == 0 {
+            send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake ID for `--msg`.");
+            return;
+        }
+        let opts: StartThreadFromMessageOptions = StartThreadFromMessageOptions {
+            .name = name.as_str(),
+            .auto_archive_duration = arch_mins,
+            .rate_limit_per_user = slow_secs,
+        };
+        mut th: ThreadInfo = th_mod.start_thread_from_message(rest, ch_id, mid.as_str(), opts, reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Thread Creation Failed", "Could not start thread from message.");
+            return;
+        };
+        defer th.deinit();
+
+        mut desc: String = String.from_str("Started thread <#");
+        desc.push_str(th.id.as_str());
+        desc.push_str("> from message `");
+        desc.push_str(mid.as_str());
+        desc.push_str("`.");
+        defer desc.deinit();
+        send_ok(rest, st, ch_id, "Thread Created", desc.as_str());
+    } else {
+        mut opts: StartThreadOptions = StartThreadOptions.public_thread(name.as_str());
+        if pc.&.has_flag("private") {
+            opts = StartThreadOptions.private_thread(name.as_str(), true);
+        }
+        opts.auto_archive_duration = arch_mins;
+        opts.rate_limit_per_user = slow_secs;
+
+        mut th: ThreadInfo = th_mod.start_thread(rest, ch_id, opts, reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Thread Creation Failed", "Check `CREATE_PUBLIC_THREADS` / `CREATE_PRIVATE_THREADS` permissions.");
+            return;
+        };
+        defer th.deinit();
+
+        mut desc: String = String.from_str("Started standalone thread <#");
+        desc.push_str(th.id.as_str());
+        desc.push_str("> (`");
+        desc.push_str(th.name.as_str());
+        desc.push_str("`).");
+        defer desc.deinit();
+        send_ok(rest, st, ch_id, "Thread Created", desc.as_str());
+    }
+}
+
+pub proc handle_forumpost(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 3 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!forumpost <#forum_channel> \"<title>\" \"<message...>\" [--tags id1,id2] [--archive 1h|24h|3d|7d]`");
+        return;
+    }
+    mut raw_ch: String = pc.&.arg(0);
+    mut forum_id: String = pr.extract_snowflake_id(raw_ch.as_str());
+    raw_ch.deinit();
+    defer forum_id.deinit();
+    if forum_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Forum Channel", "Provide a valid `#forum` mention or Snowflake ID.");
+        return;
+    }
+
+    mut title: String = pc.&.arg(1);
+    defer title.deinit();
+    mut body: String = pc.&.join_args_from(2);
+    defer body.deinit();
+
+    mut arch_f: String = pc.&.get_flag("archive");
+    defer arch_f.deinit();
+    let arch_mins: u32 = parse_archive_duration_label(arch_f.as_str());
+    if arch_mins == 0 {
+        send_err(rest, st, ch_id, "Invalid Archive Duration", "Use `1h`, `24h`, `3d`, or `7d`.");
+        return;
+    }
+
+    mut tags_flag: String = pc.&.get_flag("tags");
+    defer tags_flag.deinit();
+    mut tag_vec: Vec(String) = m_msg.split_ids_csv(tags_flag.as_str());
+    defer {
+        mut d: usize = 0;
+        while d < tag_vec.len() {
+            mut x = tag_vec.at(d);
+            x.deinit();
+            d = d + 1;
+        }
+        tag_vec.deinit();
+    }
+    if tag_vec.len() > MAX_APPLIED_TAGS {
+        send_err(rest, st, ch_id, "Too Many Tags", "Discord Forum/Media posts allow at most **5** `applied_tags`.");
+        return;
+    }
+
+    mut tag_slices: [5]str = [""; 5];
+    mut i: usize = 0;
+    while i < tag_vec.len() {
+        let t_item = tag_vec.at(i);
+        tag_slices[i] = t_item.as_str();
+        i = i + 1;
+    }
+
+    mut opts: StartForumPostOptions = StartForumPostOptions.simple(title.as_str(), body.as_str());
+    opts.auto_archive_duration = arch_mins;
+    opts.applied_tags = tag_slices[0..tag_vec.len()];
+
+    mut reason: String = pc.&.reason_or("Forum post via TinoGuard !forumpost");
+    defer reason.deinit();
+
+    mut post: ThreadInfo = th_mod.start_forum_post(rest, forum_id.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Forum Post Failed", "Ensure the target is a Forum/Media channel and tag IDs are valid.");
+        return;
+    };
+    defer post.deinit();
+
+    mut desc: String = String.from_str("Created forum post <#");
+    desc.push_str(post.id.as_str());
+    desc.push_str("> (`");
+    desc.push_str(post.name.as_str());
+    desc.push_str("`).");
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Forum Post Created", desc.as_str());
+}
+
+pub proc handle_archive_thread(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut tid: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            tid.deinit();
+            tid = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer tid.deinit();
+
+    mut opts: ModifyThreadOptions = ModifyThreadOptions.empty();
+    let unarchive: bool = pc.&.has_flag("unarchive");
+    opts.archived = PatchBool.of(!unarchive);
+
+    mut reason: String = pc.&.reason_or("Thread archive toggled via TinoGuard");
+    defer reason.deinit();
+
+    mut th: ThreadInfo = th_mod.modify_thread(rest, tid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Thread Update Failed", "Ensure target is a thread and bot has `MANAGE_THREADS`.");
+        return;
+    };
+    th.deinit();
+
+    if unarchive {
+        send_ok(rest, st, ch_id, "Thread Unarchived", "Set `archived: false` via tri-state `ModifyThreadOptions`.");
+    } else {
+        send_ok(rest, st, ch_id, "Thread Archived", "Set `archived: true` via tri-state `ModifyThreadOptions`.");
+    }
+}
+
+pub proc handle_lock_thread(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut tid: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            tid.deinit();
+            tid = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer tid.deinit();
+
+    mut opts: ModifyThreadOptions = ModifyThreadOptions.empty();
+    let unlock: bool = pc.&.has_flag("unlock");
+    opts.locked = PatchBool.of(!unlock);
+
+    mut reason: String = pc.&.reason_or("Thread lock toggled via TinoGuard");
+    defer reason.deinit();
+
+    mut th: ThreadInfo = th_mod.modify_thread(rest, tid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Thread Lock Failed", "Ensure target is a thread and bot has `MANAGE_THREADS`.");
+        return;
+    };
+    th.deinit();
+
+    if unlock {
+        send_ok(rest, st, ch_id, "Thread Unlocked", "Set `locked: false`.");
+    } else {
+        send_ok(rest, st, ch_id, "Thread Locked", "Set `locked: true`.");
+    }
+}
+
+pub proc handle_rename_thread(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Name", "Usage: `!renamethread \"<new_name>\" [--thread <id>] [--reason \"...\"]`");
+        return;
+    }
+    mut new_name: String = pc.&.join_args_from(0);
+    defer new_name.deinit();
+
+    mut tid: String = String.from_str(ch_id);
+    mut tf: String = pc.&.get_flag("thread");
+    if tf.len() > 0 {
+        mut parsed: String = pr.extract_snowflake_id(tf.as_str());
+        if parsed.len() > 0 {
+            tid.deinit();
+            tid = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    tf.deinit();
+    defer tid.deinit();
+
+    mut opts: ModifyThreadOptions = ModifyThreadOptions.empty();
+    opts.name = PatchStr.of(new_name.as_str());
+    mut reason: String = pc.&.reason_or("Thread renamed via TinoGuard");
+    defer reason.deinit();
+
+    mut th: ThreadInfo = th_mod.modify_thread(rest, tid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Rename Failed", "Could not rename thread.");
+        return;
+    };
+    th.deinit();
+    send_ok(rest, st, ch_id, "Thread Renamed", "Updated thread name.");
+}
+
+pub proc handle_thread_membership_self(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, leave: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut tid: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            tid.deinit();
+            tid = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer tid.deinit();
+
+    if leave {
+        th_mod.leave_thread(rest, tid.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Leave Thread Failed", "Could not leave thread.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Left Thread", "Bot left the thread.");
+    } else {
+        th_mod.join_thread(rest, tid.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Join Thread Failed", "Could not join thread.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Joined Thread", "Bot joined the thread.");
+    }
+}
+
+pub proc handle_thread_member_user(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, remove: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        if remove {
+            send_err(rest, st, ch_id, "Missing User", "Usage: `!rmmember <@user|id> [thread_id]`");
+        } else {
+            send_err(rest, st, ch_id, "Missing User", "Usage: `!addmember <@user|id> [thread_id]`");
+        }
+        return;
+    }
+    mut raw_u: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw_u.as_str());
+    raw_u.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User", "Provide a valid user mention or Snowflake ID.");
+        return;
+    }
+
+    mut tid: String = String.from_str(ch_id);
+    if pc.&.arg_count() >= 2 {
+        mut a1: String = pc.&.arg(1);
+        mut parsed: String = pr.extract_snowflake_id(a1.as_str());
+        a1.deinit();
+        if parsed.len() > 0 {
+            tid.deinit();
+            tid = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer tid.deinit();
+
+    if remove {
+        th_mod.remove_thread_member(rest, tid.as_str(), uid.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Remove Member Failed", "Could not remove user from thread.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Member Removed", "Removed user from the thread.");
+    } else {
+        th_mod.add_thread_member(rest, tid.as_str(), uid.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Add Member Failed", "Could not add user to thread.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Member Added", "Added user to the thread.");
+    }
+}

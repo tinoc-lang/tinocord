@@ -1,0 +1,652 @@
+//! TinoGuard Milestone 3 — Channels, Permission Overwrites & Invites (`examples/tinoguard/mod_channels.tnc`).
+//!
+//! Live-tests `tinocord` v0.2.0 Phases 1 & 7:
+//! - `!chinfo [#channel|id]` (includes Nov 2026 `CHAN_FLAG_OBFUSCATED` detection)
+//! - `!mkchan <name> [--type text|voice|category|forum|announcement] [--topic "..."] [--slowmode <secs>] [--nsfw] [--reason "..."]`
+//! - `!editchan [#channel] [--name "..."] [--topic "..."] [--clear-topic] [--slowmode <secs>] [--nsfw true|false] [--reason "..."]`
+//! - `!delchan <#channel|id> [--reason "..."]` (protected by Confirm/Cancel buttons)
+//! - `!lock [#channel] [--reason "..."]` / `!unlock [#channel] [--reason "..."]`
+//! - `!invite [#channel] [--age <secs>] [--uses <n>] [--temp] [--reason "..."]`
+//! - `!inviteinfo <code>` / `!delinvite <code> [--reason "..."]`
+//! - `!dm <@user|id> <text...>`
+//! - `!permcheck <base_bits> [--allow <bits>] [--deny <bits>] [--owner]`
+
+import std.time;
+import std.collections.string : String;
+import std.string as s;
+import ...src.error : DiscordErr;
+import ...src.snowflake : Snowflake;
+import ...src.flags : CHANNEL_GUILD_TEXT, CHANNEL_DM, CHANNEL_GUILD_VOICE, CHANNEL_GROUP_DM, CHANNEL_GUILD_CATEGORY, CHANNEL_GUILD_ANNOUNCEMENT, CHANNEL_ANNOUNCEMENT_THREAD, CHANNEL_PUBLIC_THREAD, CHANNEL_PRIVATE_THREAD, CHANNEL_GUILD_STAGE_VOICE, CHANNEL_GUILD_FORUM, CHANNEL_GUILD_MEDIA, CHAN_FLAG_OBFUSCATED;
+import ...src.permissions : Permissions, PermissionOverwrite, OVERWRITE_ROLE, PERM_ADMINISTRATOR, PERM_MANAGE_CHANNELS, PERM_MANAGE_GUILD, PERM_VIEW_CHANNEL, PERM_SEND_MESSAGES, PERM_MANAGE_MESSAGES, PERM_ADD_REACTIONS, PERM_SEND_MESSAGES_IN_THREADS, PERM_MODERATE_MEMBERS, PERM_PIN_MESSAGES, PERM_BYPASS_SLOWMODE, compute_channel_permissions;
+import ...src.patch : PatchStr, PatchBool, PatchU64;
+import ...src.rest : RestClient;
+import ...src.endpoints as ep;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.components : ActionRow;
+import ...src.channels as ch_mod;
+import ...src.channels : ChannelInfo, InviteInfo, CreateChannelOptions, ModifyChannelOptions, CreateInviteOptions;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .ui;
+
+const EMPTY_PERMS_CH: [1]Permissions = [Permissions { .bits = 0 }];
+const EMPTY_OW_CH: [1]PermissionOverwrite = [
+    PermissionOverwrite {
+        .id = Snowflake { .raw = 0 },
+        .kind = OVERWRITE_ROLE,
+        .allow = Permissions { .bits = 0 },
+        .deny = Permissions { .bits = 0 },
+},
+];
+
+// === Pure Helpers (Unit-Testable) ===
+
+pub proc channel_type_label(ch_type: i64): str {
+    if ch_type == @cast(i64, CHANNEL_GUILD_TEXT) {
+        return "Guild Text (0)";
+    }
+    if ch_type == @cast(i64, CHANNEL_DM) {
+        return "DM (1)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GUILD_VOICE) {
+        return "Guild Voice (2)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GROUP_DM) {
+        return "Group DM (3)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GUILD_CATEGORY) {
+        return "Category (4)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GUILD_ANNOUNCEMENT) {
+        return "Announcement (5)";
+    }
+    if ch_type == @cast(i64, CHANNEL_ANNOUNCEMENT_THREAD) {
+        return "Announcement Thread (10)";
+    }
+    if ch_type == @cast(i64, CHANNEL_PUBLIC_THREAD) {
+        return "Public Thread (11)";
+    }
+    if ch_type == @cast(i64, CHANNEL_PRIVATE_THREAD) {
+        return "Private Thread (12)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GUILD_STAGE_VOICE) {
+        return "Stage Voice (13)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GUILD_FORUM) {
+        return "Forum (15)";
+    }
+    if ch_type == @cast(i64, CHANNEL_GUILD_MEDIA) {
+        return "Media (16)";
+    }
+    return "Other";
+}
+
+pub proc parse_channel_type_name(name: str): i64 {
+    if name.len == 0 or s.eq_ignore_ascii_case(name, "text") {
+        return @cast(i64, CHANNEL_GUILD_TEXT);
+    }
+    if s.eq_ignore_ascii_case(name, "voice") {
+        return @cast(i64, CHANNEL_GUILD_VOICE);
+    }
+    if s.eq_ignore_ascii_case(name, "category") {
+        return @cast(i64, CHANNEL_GUILD_CATEGORY);
+    }
+    if s.eq_ignore_ascii_case(name, "announcement") or s.eq_ignore_ascii_case(name, "news") {
+        return @cast(i64, CHANNEL_GUILD_ANNOUNCEMENT);
+    }
+    if s.eq_ignore_ascii_case(name, "stage") {
+        return @cast(i64, CHANNEL_GUILD_STAGE_VOICE);
+    }
+    if s.eq_ignore_ascii_case(name, "forum") {
+        return @cast(i64, CHANNEL_GUILD_FORUM);
+    }
+    if s.eq_ignore_ascii_case(name, "media") {
+        return @cast(i64, CHANNEL_GUILD_MEDIA);
+    }
+    return -1;
+}
+
+/// Formats a human-readable summary of key 64-bit Discord permissions (including Feb 2026 bits).
+pub proc format_key_permissions(p: Permissions): String {
+    mut out: String = String.from_str("");
+    if p.has(PERM_ADMINISTRATOR) {
+        out.push_str("`ADMINISTRATOR` ");
+    }
+    if p.has(PERM_VIEW_CHANNEL) {
+        out.push_str("`VIEW_CHANNEL` ");
+    }
+    if p.has(PERM_SEND_MESSAGES) {
+        out.push_str("`SEND_MESSAGES` ");
+    }
+    if p.has(PERM_MANAGE_MESSAGES) {
+        out.push_str("`MANAGE_MESSAGES` ");
+    }
+    if p.has(PERM_MANAGE_CHANNELS) {
+        out.push_str("`MANAGE_CHANNELS` ");
+    }
+    if p.has(PERM_MANAGE_GUILD) {
+        out.push_str("`MANAGE_GUILD` ");
+    }
+    if p.has(PERM_MODERATE_MEMBERS) {
+        out.push_str("`MODERATE_MEMBERS` ");
+    }
+    if p.has(PERM_PIN_MESSAGES) {
+        out.push_str("`PIN_MESSAGES` ");
+    }
+    if p.has(PERM_BYPASS_SLOWMODE) {
+        out.push_str("`BYPASS_SLOWMODE` ");
+    }
+    if out.len() == 0 {
+        out.push_str("*(none of the tracked key bits)*");
+    }
+    return out;
+}
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Command Handlers ===
+
+pub proc build_channel_info_embed(info: &ChannelInfo): Embed {
+    mut title: String = String.from_str("Channel: #");
+    title.push_str(info.&.name.as_str());
+    defer title.deinit();
+
+    mut desc: str = info.&.topic.as_str();
+    if desc.len == 0 {
+        desc = "*(no topic set)*";
+    }
+    mut e: Embed = ui.embed_info(title.as_str(), desc);
+    e.add_field("Channel ID", info.&.id.as_str(), true);
+    e.add_field("Type", channel_type_label(@cast(i64, info.&.kind)), true);
+
+    mut slow_s: String = String.from_str("");
+    slow_s.push_i64(info.&.rate_limit_per_user);
+    slow_s.push_str("s");
+    e.add_field("Slowmode", slow_s.as_str(), true);
+    slow_s.deinit();
+
+    if info.&.nsfw {
+        e.add_field("NSFW", "Yes", true);
+    } else {
+        e.add_field("NSFW", "No", true);
+    }
+    if info.&.flags.has(CHAN_FLAG_OBFUSCATED) {
+        e.add_field("Obfuscated (Nov 2026)", "Yes (Hidden)", true);
+    } else {
+        e.add_field("Obfuscated (Nov 2026)", "No", true);
+    }
+    if info.&.parent_id.len() > 0 {
+        e.add_field("Parent ID", info.&.parent_id.as_str(), true);
+    }
+    return e;
+}
+
+pub proc handle_chinfo(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut target_ch: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            target_ch.deinit();
+            target_ch = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer target_ch.deinit();
+
+    mut info: ChannelInfo = ch_mod.get_channel(rest, target_ch.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Channel Lookup Failed", "Could not fetch channel metadata.");
+        return;
+    };
+    defer info.deinit();
+
+    mut e: Embed = build_channel_info_embed(&info);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_mkchan(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if pc.&.arg_count() < 1 or gid.len == 0 {
+        send_err(rest, st, ch_id, "Missing Channel Name", "Usage: `!mkchan <name> [--type text|voice|category|forum|announcement] [--topic \"...\"] [--slowmode <secs>] [--nsfw] [--reason \"...\"]`");
+        return;
+    }
+
+    mut name: String = pc.&.arg(0);
+    defer name.deinit();
+    mut type_flag: String = pc.&.get_flag("type");
+    defer type_flag.deinit();
+    let ch_type: i64 = parse_channel_type_name(type_flag.as_str());
+    if ch_type < 0 {
+        send_err(rest, st, ch_id, "Unknown Channel Type", "Supported types: `text`, `voice`, `category`, `announcement`, `stage`, `forum`, `media`.");
+        return;
+    }
+
+    mut topic: String = pc.&.get_flag("topic");
+    defer topic.deinit();
+    mut slow_flag: String = pc.&.get_flag("slowmode");
+    defer slow_flag.deinit();
+    mut slow_secs: u32 = 0;
+    if slow_flag.len() > 0 {
+        let sv: i64 = pr.parse_u64_str(slow_flag.as_str());
+        if sv >= 0 and sv <= 21600 {
+            slow_secs = @cast(u32, sv);
+        }
+    }
+
+    mut opts: CreateChannelOptions = CreateChannelOptions.text(name.as_str());
+    opts.kind = @cast(u8, ch_type);
+    opts.topic = topic.as_str();
+    opts.rate_limit_per_user = slow_secs;
+    opts.nsfw = pc.&.has_flag("nsfw");
+
+    mut reason: String = pc.&.reason_or("Created via TinoGuard !mkchan");
+    defer reason.deinit();
+
+    mut created: ChannelInfo = ch_mod.create_guild_channel(rest, gid, opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Channel Create Failed", "Discord rejected channel creation (check `MANAGE_CHANNELS` permission).");
+        return;
+    };
+    defer created.deinit();
+
+    mut desc: String = String.from_str("Created <#");
+    desc.push_str(created.id.as_str());
+    desc.push_str("> (`");
+    desc.push_str(created.name.as_str());
+    desc.push_str("`).");
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Channel Created", desc.as_str());
+}
+
+pub proc handle_editchan(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut target_ch: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            target_ch.deinit();
+            target_ch = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer target_ch.deinit();
+
+    mut opts: ModifyChannelOptions = ModifyChannelOptions.empty();
+    mut name_flag: String = pc.&.get_flag("name");
+    defer name_flag.deinit();
+    if name_flag.len() > 0 {
+        opts.name = PatchStr.of(name_flag.as_str());
+    }
+
+    mut topic_flag: String = pc.&.get_flag("topic");
+    defer topic_flag.deinit();
+    if pc.&.has_flag("clear-topic") {
+        opts.topic = PatchStr.null_val();
+    } else if topic_flag.len() > 0 {
+        opts.topic = PatchStr.of(topic_flag.as_str());
+    }
+
+    mut slow_flag: String = pc.&.get_flag("slowmode");
+    defer slow_flag.deinit();
+    if slow_flag.len() > 0 {
+        let sv: i64 = pr.parse_u64_str(slow_flag.as_str());
+        if sv >= 0 and sv <= 21600 {
+            opts.rate_limit_per_user = PatchU64.of(@cast(u64, sv));
+        }
+    }
+
+    mut nsfw_flag: String = pc.&.get_flag("nsfw");
+    defer nsfw_flag.deinit();
+    if s.eq_ignore_ascii_case(nsfw_flag.as_str(), "true") {
+        opts.nsfw = PatchBool.of(true);
+    } else if s.eq_ignore_ascii_case(nsfw_flag.as_str(), "false") {
+        opts.nsfw = PatchBool.of(false);
+    }
+
+    mut reason: String = pc.&.reason_or("Edited via TinoGuard !editchan");
+    defer reason.deinit();
+
+    mut updated: ChannelInfo = ch_mod.modify_channel(rest, target_ch.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Channel Edit Failed", "Could not update channel (check `MANAGE_CHANNELS` permission).");
+        return;
+    };
+    defer updated.deinit();
+    send_ok(rest, st, ch_id, "Channel Updated", "Applied tri-state `ModifyChannelOptions` update.");
+}
+
+pub proc handle_delchan_request(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Channel", "Usage: `!delchan <#channel|channel_id> [--reason \"...\"]`");
+        return;
+    }
+    mut a0: String = pc.&.arg(0);
+    mut target_ch: String = pr.extract_snowflake_id(a0.as_str());
+    a0.deinit();
+    defer target_ch.deinit();
+    if target_ch.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Channel", "Provide a valid `#channel` mention or Snowflake ID.");
+        return;
+    }
+    mut reason: String = pc.&.reason_or("Deleted via TinoGuard !delchan");
+    defer reason.deinit();
+
+    let cid: u64 = st.&.create_confirm(
+        "delchan",
+        msg.&.author_id.as_str(),
+        msg.&.guild_id.as_str(),
+        ch_id,
+        target_ch.as_str(),
+        reason.as_str(),
+        time.unix_ms()
+    );
+
+    mut details: String = String.from_str("Permanently delete channel <#");
+    details.push_str(target_ch.as_str());
+    details.push_str("> (`");
+    details.push_str(target_ch.as_str());
+    details.push_str("`)?\nThis cannot be undone.");
+    defer details.deinit();
+
+    mut e: Embed = ui.build_confirm_embed(cid, "Confirm Channel Deletion", details.as_str(), reason.as_str());
+    defer e.deinit();
+    mut row: ActionRow = ui.build_confirm_row(cid);
+    defer row.deinit();
+
+    ui.send_embed_with_row(rest, ch_id, "", &e, &row) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+    };
+}
+
+pub proc execute_confirmed_delchan(rest: RestClient, st: &mut BotState, target_channel_id: str, reason: str): DiscordErr!String {
+    mut deleted: ChannelInfo = ch_mod.delete_channel(rest, target_channel_id, reason) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return DiscordErr.HttpError;
+    };
+    mut name: String = String.from_str(deleted.name.as_str());
+    deleted.deinit();
+    return name;
+}
+
+pub proc handle_lock(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, unlock: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 {
+        send_err(rest, st, ch_id, "Guild Required", "`!lock` / `!unlock` only works inside a server.");
+        return;
+    }
+
+    mut target_ch: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            target_ch.deinit();
+            target_ch = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer target_ch.deinit();
+
+    mut reason: String = pc.&.reason_or("Channel lock/unlock via TinoGuard");
+    defer reason.deinit();
+
+    let lock_mask: Permissions = Permissions.from_raw(PERM_SEND_MESSAGES | PERM_ADD_REACTIONS | PERM_SEND_MESSAGES_IN_THREADS);
+    if unlock {
+        ch_mod.edit_channel_permissions(rest, target_ch.as_str(), gid, OVERWRITE_ROLE, Permissions.none(), Permissions.none(), reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Unlock Failed", "Check `MANAGE_ROLES` / `MANAGE_CHANNELS` permissions.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Channel Unlocked", "Cleared `@everyone` send-message deny overwrite.");
+    } else {
+        ch_mod.edit_channel_permissions(rest, target_ch.as_str(), gid, OVERWRITE_ROLE, Permissions.none(), lock_mask, reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Lock Failed", "Check `MANAGE_ROLES` / `MANAGE_CHANNELS` permissions.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Channel Locked", "Denied `@everyone` `SEND_MESSAGES`, `ADD_REACTIONS`, and `SEND_MESSAGES_IN_THREADS`.");
+    }
+}
+
+pub proc handle_invite(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut target_ch: String = String.from_str(ch_id);
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(a0.as_str());
+        a0.deinit();
+        if parsed.len() > 0 {
+            target_ch.deinit();
+            target_ch = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer target_ch.deinit();
+
+    mut opts: CreateInviteOptions = CreateInviteOptions.default();
+    mut age_f: String = pc.&.get_flag("age");
+    defer age_f.deinit();
+    if age_f.len() > 0 {
+        let secs: i64 = pr.parse_duration_seconds(age_f.as_str());
+        if secs >= 0 and secs <= 604800 {
+            opts.max_age = @cast(u32, secs);
+        }
+    }
+    mut uses_f: String = pc.&.get_flag("uses");
+    defer uses_f.deinit();
+    if uses_f.len() > 0 {
+        let u: i64 = pr.parse_u64_str(uses_f.as_str());
+        if u >= 0 and u <= 100 {
+            opts.max_uses = @cast(u32, u);
+        }
+    }
+    opts.temporary = pc.&.has_flag("temp");
+
+    mut reason: String = pc.&.reason_or("Invite created via TinoGuard");
+    defer reason.deinit();
+
+    mut inv: InviteInfo = ch_mod.create_channel_invite(rest, target_ch.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Invite Failed", "Could not create invite (check `CREATE_INSTANT_INVITE`).");
+        return;
+    };
+    defer inv.deinit();
+
+    mut desc: String = String.from_str("https://discord.gg/");
+    desc.push_str(inv.code.as_str());
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Invite Created", desc.as_str());
+}
+
+pub proc handle_inviteinfo(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Code", "Usage: `!inviteinfo <invite_code>`");
+        return;
+    }
+    mut code: String = pc.&.arg(0);
+    defer code.deinit();
+
+    mut inv: InviteInfo = ch_mod.get_invite(rest, code.as_str(), true, true) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Invite Not Found", "Could not resolve that invite code.");
+        return;
+    };
+    defer inv.deinit();
+
+    mut e: Embed = ui.embed_info("Invite Metadata", inv.code.as_str());
+    defer e.deinit();
+    if inv.guild_id.len() > 0 {
+        e.add_field("Guild ID", inv.guild_id.as_str(), true);
+    }
+    if inv.channel_id.len() > 0 {
+        e.add_field("Channel ID", inv.channel_id.as_str(), true);
+    }
+    mut uses_s: String = String.from_str("");
+    uses_s.push_i64(inv.uses);
+    uses_s.push_str("/");
+    uses_s.push_i64(inv.max_uses);
+    e.add_field("Uses", uses_s.as_str(), true);
+    uses_s.deinit();
+
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_delinvite(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Code", "Usage: `!delinvite <invite_code> [--reason \"...\"]`");
+        return;
+    }
+    mut code: String = pc.&.arg(0);
+    defer code.deinit();
+    mut reason: String = pc.&.reason_or("Invite revoked via TinoGuard");
+    defer reason.deinit();
+
+    mut inv: InviteInfo = ch_mod.delete_invite(rest, code.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Revoke Failed", "Could not revoke that invite.");
+        return;
+    };
+    inv.deinit();
+    send_ok(rest, st, ch_id, "Invite Revoked", "Deleted the invite via `DELETE /invites/{code}`.");
+}
+
+pub proc handle_dm(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!dm <@user|user_id> <message...>`");
+        return;
+    }
+    mut raw_u: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw_u.as_str());
+    raw_u.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User", "Provide a valid user mention or Snowflake ID.");
+        return;
+    }
+    mut text: String = pc.&.join_args_from(1);
+    defer text.deinit();
+
+    mut dm_ch: ChannelInfo = ch_mod.create_dm_channel(rest, uid.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "DM Channel Failed", "Could not open DM channel with that user.");
+        return;
+    };
+    defer dm_ch.deinit();
+
+    mut sent = ep.send_message(rest, dm_ch.id.as_str(), text.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "DM Send Failed", "User may have DMs disabled from server members.");
+        return;
+    };
+    sent.deinit();
+    send_ok(rest, st, ch_id, "DM Sent", "Delivered message via `POST /users/@me/channels`.");
+}
+
+proc parse_perms_or_none(raw: str): Permissions {
+    if raw.len == 0 {
+        return Permissions.none();
+    }
+    return Permissions.parse(raw) catch {
+        return Permissions.none();
+    };
+}
+
+pub proc handle_permcheck(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Bitfield", "Usage: `!permcheck <base_bits> [--allow <bits>] [--deny <bits>] [--owner]`");
+        return;
+    }
+    mut base_s: String = pc.&.arg(0);
+    let base_p: Permissions = Permissions.parse(base_s.as_str()) catch {
+        base_s.deinit();
+        send_err(rest, st, ch_id, "Invalid Bitfield", "Provide a 64-bit unsigned integer permission string.");
+        return;
+    };
+    base_s.deinit();
+
+    mut allow_f: String = pc.&.get_flag("allow");
+    let allow_p: Permissions = parse_perms_or_none(allow_f.as_str());
+    allow_f.deinit();
+
+    mut deny_f: String = pc.&.get_flag("deny");
+    let deny_p: Permissions = parse_perms_or_none(deny_f.as_str());
+    deny_f.deinit();
+
+    let is_owner: bool = pc.&.has_flag("owner");
+    let fake_gid: Snowflake = Snowflake { .raw = 1 };
+    let fake_uid: Snowflake = Snowflake { .raw = 2 };
+    let fake_roles: [1]Snowflake = [fake_gid];
+    let ow: [1]PermissionOverwrite = [PermissionOverwrite.member(fake_uid, allow_p, deny_p)];
+
+    let eff: Permissions = compute_channel_permissions(
+        is_owner,
+        fake_gid,
+        fake_uid,
+        base_p,
+        EMPTY_PERMS_CH[0..0],
+        fake_roles[0..0],
+        ow[0..1]
+    );
+
+    mut eff_str: String = eff.to_string();
+    defer eff_str.deinit();
+    mut summary: String = format_key_permissions(eff);
+    defer summary.deinit();
+
+    mut e: Embed = ui.embed_info("64-Bit Channel Permission Calculator", summary.as_str());
+    defer e.deinit();
+    e.add_field("Effective Bits", eff_str.as_str(), true);
+
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
