@@ -1,4 +1,5 @@
-//! Discord Gateway v10 opcodes, packet parser, and outbound builders (`tinocord.gateway_proto`).
+//! Discord Gateway v10 opcodes, packet parser, outbound builders, and transport
+//! guards (`tinocord.gateway_proto`).
 
 import std.mem : Arena, kb;
 import std.collections.string : String;
@@ -20,6 +21,24 @@ pub const GW_REQUEST_GUILD_MEMBERS: i64 = 8;
 pub const GW_INVALID_SESSION: i64 = 9;
 pub const GW_HELLO: i64 = 10;
 pub const GW_HEARTBEAT_ACK: i64 = 11;
+pub const GW_REQUEST_SOUNDBOARD_SOUNDS: i64 = 31;
+pub const GW_REQUEST_CHANNEL_INFO: i64 = 43;
+
+// Gateway v10 transport limits
+/// Maximum byte length of a single outbound Gateway payload (4,096 bytes).
+pub const GW_MAX_SEND_BYTES: usize = 4096;
+/// Maximum outbound Gateway events allowed per 60-second window.
+pub const GW_OUTBOUND_LIMIT: usize = 120;
+/// Outbound Gateway rate-limit window in milliseconds (60 seconds).
+pub const GW_OUTBOUND_WINDOW_MS: u64 = 60000;
+
+// Discord Activity Types (for Op 3 Presence Update)
+pub const ACTIVITY_PLAYING: u8 = 0;
+pub const ACTIVITY_STREAMING: u8 = 1;
+pub const ACTIVITY_LISTENING: u8 = 2;
+pub const ACTIVITY_WATCHING: u8 = 3;
+pub const ACTIVITY_CUSTOM: u8 = 4;
+pub const ACTIVITY_COMPETING: u8 = 5;
 
 /// Parsed top-level Discord Gateway envelope `{ op, s, t, d }`.
 pub struct GatewayPacket {
@@ -34,6 +53,35 @@ pub struct GatewayPacket {
 pub proc (p: &mut GatewayPacket) deinit(): void {
     p.&.event_name.deinit();
     p.&.raw_json.deinit();
+}
+
+/// Validates that an outbound Gateway payload is non-empty and within Discord's 4,096-byte limit.
+pub proc validate_gateway_payload(payload: str): DiscordErr!void {
+    if payload.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if payload.len > GW_MAX_SEND_BYTES {
+        return DiscordErr.PayloadTooLarge;
+    }
+    return;
+}
+
+/// Returns the Discord Gateway v10 WebSocket query string, optionally enabling `zlib-stream`.
+pub proc build_gateway_query(compress_zlib_stream: bool): str {
+    if compress_zlib_stream {
+        return "/?v=10&encoding=json&compress=zlib-stream";
+    }
+    return "/?v=10&encoding=json";
+}
+
+/// Returns `true` if a binary `zlib-stream` WebSocket chunk ends with Discord's
+/// 4-byte `Z_SYNC_FLUSH` suffix (`0x00 0x00 0xFF 0xFF`).
+pub proc is_zlib_flush_frame(data: []u8): bool {
+    if data.len < 4 {
+        return false;
+    }
+    let n: usize = data.len;
+    return data[n - 4] == 0x00 and data[n - 3] == 0x00 and data[n - 2] == 0xFF and data[n - 1] == 0xFF;
 }
 
 /// Builds a Heartbeat payload (`op 1`). Pass `seq < 0` for the first heartbeat (`"d":null`).
@@ -72,6 +120,90 @@ pub proc build_identify(token: str, intents: Intents): String {
     return String.from_str(w.as_str());
 }
 
+/// Builds a sharded Identify payload (`op 2`) with optional `shard` tuple and `large_threshold`.
+pub proc build_identify_sharded(token: str, intents: Intents, shard_id: u32, num_shards: u32, large_threshold: u32): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_IDENTIFY);
+    w.key("d");
+    w.begin_object();
+    w.field_str("token", token);
+    w.field_u64("intents", intents.bits);
+    w.key("properties");
+    w.begin_object();
+    w.field_str("os", "linux");
+    w.field_str("browser", "tinocord");
+    w.field_str("device", "tinocord");
+    w.end_object();
+    if num_shards > 1 {
+        w.key("shard");
+        w.begin_array();
+        w.val_u64(@cast(u64, shard_id));
+        w.val_u64(@cast(u64, num_shards));
+        w.end_array();
+    }
+    if large_threshold >= 50 and large_threshold <= 250 {
+        w.field_u64("large_threshold", @cast(u64, large_threshold));
+    }
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a Presence Update payload (`op 3`).
+/// `status` should be `"online"`, `"dnd"`, `"idle"`, `"invisible"`, or `"offline"`.
+/// Pass `since_ms < 0` to serialize `"since":null`.
+pub proc build_presence_update(status: str, activity_name: str, activity_type: u8, afk: bool, since_ms: i64): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_PRESENCE_UPDATE);
+    w.key("d");
+    w.begin_object();
+    if since_ms < 0 {
+        w.field_null("since");
+    } else {
+        w.field_i64("since", since_ms);
+    }
+    w.key("activities");
+    w.begin_array();
+    if activity_name.len > 0 {
+        w.begin_object();
+        w.field_str("name", activity_name);
+        w.field_u64("type", @cast(u64, activity_type));
+        w.end_object();
+    }
+    w.end_array();
+    w.field_str("status", status);
+    w.field_bool("afk", afk);
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a Voice State Update payload (`op 4`).
+/// Pass an empty `channel_id` (`""`) to disconnect from voice in `guild_id`.
+pub proc build_voice_state_update(guild_id: str, channel_id: str, self_mute: bool, self_deaf: bool): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_VOICE_STATE_UPDATE);
+    w.key("d");
+    w.begin_object();
+    w.field_str("guild_id", guild_id);
+    if channel_id.len == 0 {
+        w.field_null("channel_id");
+    } else {
+        w.field_str("channel_id", channel_id);
+    }
+    w.field_bool("self_mute", self_mute);
+    w.field_bool("self_deaf", self_deaf);
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
 /// Builds a Resume payload (`op 6`) to replay missed events after a reconnect.
 pub proc build_resume(token: str, session_id: str, seq: i64): String {
     mut w: jw.JsonWriter = jw.JsonWriter.init();
@@ -83,6 +215,69 @@ pub proc build_resume(token: str, session_id: str, seq: i64): String {
     w.field_str("token", token);
     w.field_str("session_id", session_id);
     w.field_i64("seq", seq);
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a Request Guild Members payload (`op 8`).
+pub proc build_request_guild_members(guild_id: str, query: str, limit: u32, presences: bool, nonce: str): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_REQUEST_GUILD_MEMBERS);
+    w.key("d");
+    w.begin_object();
+    w.field_str("guild_id", guild_id);
+    w.field_str("query", query);
+    w.field_u64("limit", @cast(u64, limit));
+    w.field_bool("presences", presences);
+    if nonce.len > 0 {
+        w.field_str("nonce", nonce);
+    }
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a Request Soundboard Sounds payload (`op 31`).
+pub proc build_request_soundboard_sounds(guild_ids: []str): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_REQUEST_SOUNDBOARD_SOUNDS);
+    w.key("d");
+    w.begin_object();
+    w.key("guild_ids");
+    w.begin_array();
+    mut i: usize = 0;
+    while i < guild_ids.len {
+        w.val_str(guild_ids[i]);
+        i = i + 1;
+    }
+    w.end_array();
+    w.end_object();
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds a Request Channel Info payload (`op 43`, Nov 2026 Channel Obfuscation).
+pub proc build_request_channel_info(guild_id: str, fields: []str): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_i64("op", GW_REQUEST_CHANNEL_INFO);
+    w.key("d");
+    w.begin_object();
+    w.field_str("guild_id", guild_id);
+    w.key("fields");
+    w.begin_array();
+    mut i: usize = 0;
+    while i < fields.len {
+        w.val_str(fields[i]);
+        i = i + 1;
+    }
+    w.end_array();
     w.end_object();
     w.end_object();
     return String.from_str(w.as_str());

@@ -1,0 +1,143 @@
+//! Phase 4 (v0.2.0) built-in `#test` suite for tinocord:
+//! Gateway Protocol v10 hardening (resume_gateway_url routing, 4096B send cap,
+//! 120 events/60s outbound limiter with heartbeat reservation, Op 3/4/8/31/43,
+//! sharded Identify, and zlib-stream transport helpers).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.intents : Intents;
+import ..src.gateway_proto as gw;
+import ..src.gateway_proto : GW_MAX_SEND_BYTES, GW_OUTBOUND_LIMIT, ACTIVITY_PLAYING;
+import ..src.gateway_session : GatewaySession, GatewayRateLimiter;
+
+proc payload_fails(text: str): bool {
+    gw.validate_gateway_payload(text) catch {
+        return true;
+    };
+    return false;
+}
+
+#test "v2 phase4: Op 3 Presence, Op 4 Voice State, Op 8 Members, Op 31 Soundboard, Op 43 Channel Info"
+proc test_outbound_opcodes(): void {
+    mut pres: String = gw.build_presence_update("dnd", "Tinoc v1", ACTIVITY_PLAYING, false, -1);
+    defer pres.deinit();
+    @assert(s.contains(pres.as_str(), "\"op\":3"));
+    @assert(s.contains(pres.as_str(), "\"since\":null"));
+    @assert(s.contains(pres.as_str(), "\"status\":\"dnd\""));
+    @assert(s.contains(pres.as_str(), "\"name\":\"Tinoc v1\""));
+
+    mut join_vc: String = gw.build_voice_state_update("111", "222", false, true);
+    defer join_vc.deinit();
+    @assert(s.contains(join_vc.as_str(), "\"op\":4"));
+    @assert(s.contains(join_vc.as_str(), "\"channel_id\":\"222\""));
+    @assert(s.contains(join_vc.as_str(), "\"self_deaf\":true"));
+
+    mut leave_vc: String = gw.build_voice_state_update("111", "", false, false);
+    defer leave_vc.deinit();
+    @assert(s.contains(leave_vc.as_str(), "\"channel_id\":null"));
+
+    mut mem: String = gw.build_request_guild_members("111", "alex", 25, true, "n1");
+    defer mem.deinit();
+    @assert(s.contains(mem.as_str(), "\"op\":8"));
+    @assert(s.contains(mem.as_str(), "\"query\":\"alex\""));
+    @assert(s.contains(mem.as_str(), "\"limit\":25"));
+    @assert(s.contains(mem.as_str(), "\"nonce\":\"n1\""));
+
+    mut gids: [2]str = ["100", "200"];
+    mut sb: String = gw.build_request_soundboard_sounds(gids[0..2]);
+    defer sb.deinit();
+    @assert(s.contains(sb.as_str(), "\"op\":31"));
+    @assert(s.contains(sb.as_str(), "\"guild_ids\":[\"100\",\"200\"]"));
+
+    mut fields: [1]str = ["status"];
+    mut ci: String = gw.build_request_channel_info("100", fields[0..1]);
+    defer ci.deinit();
+    @assert(s.contains(ci.as_str(), "\"op\":43"));
+    @assert(s.contains(ci.as_str(), "\"guild_id\":\"100\""));
+    @assert(s.contains(ci.as_str(), "\"fields\":[\"status\"]"));
+}
+
+#test "v2 phase4: sharded Identify, 4096B payload guard, and zlib-stream transport helpers"
+proc test_sharded_identify_and_transport(): void {
+    mut id: String = gw.build_identify_sharded("tok", Intents.all_non_privileged(), 2, 4, 100);
+    defer id.deinit();
+    @assert(s.contains(id.as_str(), "\"op\":2"));
+    @assert(s.contains(id.as_str(), "\"shard\":[2,4]"));
+    @assert(s.contains(id.as_str(), "\"large_threshold\":100"));
+
+    // 4096-byte outbound payload guard
+    @assert(payload_fails(""));
+    mut big: String = String.with_capacity(GW_MAX_SEND_BYTES + 1);
+    defer big.deinit();
+    mut i: usize = 0;
+    while i < GW_MAX_SEND_BYTES {
+        big.push_byte(120); // 'x'
+        i = i + 1;
+    }
+    @assert(!payload_fails(big.as_str()));
+    big.push_byte(120); // 4097 bytes
+    @assert(payload_fails(big.as_str()));
+
+    // Query & zlib-stream Z_SYNC_FLUSH boundary check
+    @assert(s.eq(gw.build_gateway_query(false), "/?v=10&encoding=json"));
+    @assert(s.eq(gw.build_gateway_query(true), "/?v=10&encoding=json&compress=zlib-stream"));
+
+    mut flush_ok: [6]u8 = [0x78, 0x9C, 0x00, 0x00, 0xFF, 0xFF];
+    mut flush_no: [6]u8 = [0x78, 0x9C, 0x01, 0x02, 0x03, 0x04];
+    @assert(gw.is_zlib_flush_frame(flush_ok[0..6]));
+    @assert(!gw.is_zlib_flush_frame(flush_no[0..6]));
+}
+
+#test "v2 phase4: 120 events/60s outbound limiter with heartbeat reservation"
+proc test_outbound_rate_limiter(): void {
+    mut grl: GatewayRateLimiter = GatewayRateLimiter.init();
+
+    // Send 118 normal events (leaving 2 reserved for heartbeats)
+    mut i: usize = 0;
+    while i < GW_OUTBOUND_LIMIT - 2 {
+        @assert(grl.wait_ms(10000 + @cast(u64, i * 10), false) == 0);
+        grl.record_send(10000 + @cast(u64, i * 10));
+        i = i + 1;
+    }
+
+    // Normal event must wait until oldest (10000) expires at 70000 -> 50000 ms wait at t=20000
+    @assert(grl.wait_ms(20000, false) == 50000);
+    // Heartbeat can still use reserved slots immediately!
+    @assert(grl.wait_ms(20000, true) == 0);
+    @assert(grl.remaining(20000) == 2);
+
+    // After 70000 ms, full window is clear again
+    @assert(grl.wait_ms(70000, false) == 0);
+}
+
+#test "v2 phase4: GatewaySession resume_gateway_url host routing and prepare_send"
+proc test_session_resume_host_and_prepare_send(): void {
+    mut sess: GatewaySession = GatewaySession.init();
+    defer sess.deinit();
+
+    // Fresh session uses default gateway host
+    mut h0: String = sess.active_gateway_host("gateway.discord.gg");
+    defer h0.deinit();
+    @assert(s.eq(h0.as_str(), "gateway.discord.gg"));
+
+    // After READY + seq, resume MUST use resume_gateway_url host
+    sess.set_ready("sess_99", "wss://us-west2.gateway.discord.gg/?v=10");
+    sess.record_seq(42);
+    mut h1: String = sess.active_gateway_host("gateway.discord.gg");
+    defer h1.deinit();
+    @assert(s.eq(h1.as_str(), "us-west2.gateway.discord.gg"));
+
+    // prepare_send records normal valid payload
+    let w0: u64 = sess.prepare_send("{\"op\":1,\"d\":42}", 5000, true) catch {
+        @assert(false);
+        return;
+    };
+    @assert(w0 == 0);
+    @assert(sess.outbound_limiter.remaining(5000) == GW_OUTBOUND_LIMIT - 1);
+
+    // Clearing session returns to default gateway host
+    sess.clear_session();
+    mut h2: String = sess.active_gateway_host("gateway.discord.gg");
+    defer h2.deinit();
+    @assert(s.eq(h2.as_str(), "gateway.discord.gg"));
+}

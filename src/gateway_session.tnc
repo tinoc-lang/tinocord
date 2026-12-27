@@ -1,11 +1,13 @@
-//! Discord Gateway v10 session state, heartbeat timer, and resume logic (`tinocord.gateway_session`).
+//! Discord Gateway v10 session state, heartbeat timer, resume URL routing,
+//! and 120 events / 60s outbound rate limiter (`tinocord.gateway_session`).
 
 import std.mem : Arena, kb;
 import std.collections.string : String;
 import std.json.parser as jp;
 import std.json.value as jv;
 import std.string as s;
-import .gateway_proto : GatewayPacket, GW_DISPATCH, GW_HEARTBEAT, GW_RECONNECT, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK;
+import .error : DiscordErr;
+import .gateway_proto : GatewayPacket, GW_DISPATCH, GW_HEARTBEAT, GW_RECONNECT, GW_INVALID_SESSION, GW_HELLO, GW_HEARTBEAT_ACK, GW_OUTBOUND_LIMIT, GW_OUTBOUND_WINDOW_MS, validate_gateway_payload;
 
 /// Action returned by the session state machine after processing a Gateway packet.
 pub enum GatewayAction {
@@ -17,7 +19,95 @@ pub enum GatewayAction {
     ReconnectFresh,
 }
 
-/// Tracks sequence number, heartbeat timing, and session resume metadata.
+/// Outbound Gateway rate limiter enforcing Discord's 120 events / 60s cap
+/// while reserving 2 slots so heartbeats are never starved.
+pub struct GatewayRateLimiter {
+    timestamps: [120]u64;
+    head: usize;
+    count: usize;
+    pub reserved_for_heartbeat: usize;
+}
+
+pub proc GatewayRateLimiter.init(): GatewayRateLimiter {
+    return GatewayRateLimiter {
+        .timestamps = [0; 120],
+        .head = 0,
+        .count = 0,
+        .reserved_for_heartbeat = 2,
+    };
+}
+
+/// Counts active (non-expired) events in the current 60-second window at `now_ms`.
+pub proc (grl: &GatewayRateLimiter) active_count(now_ms: u64): usize {
+    mut active: usize = 0;
+    mut i: usize = 0;
+    while i < grl.&.count {
+        let idx: usize = (grl.&.head + i) % GW_OUTBOUND_LIMIT;
+        let ts: u64 = grl.&.timestamps[idx];
+        if ts + GW_OUTBOUND_WINDOW_MS > now_ms {
+            active = active + 1;
+        }
+        i = i + 1;
+    }
+    return active;
+}
+
+/// Returns how many outbound event slots remain at `now_ms` (including reserved heartbeat slots).
+pub proc (grl: &GatewayRateLimiter) remaining(now_ms: u64): usize {
+    let active: usize = grl.&.active_count(now_ms);
+    if active >= GW_OUTBOUND_LIMIT {
+        return 0;
+    }
+    return GW_OUTBOUND_LIMIT - active;
+}
+
+/// Returns milliseconds to wait before sending an outbound Gateway event.
+/// Non-heartbeat events respect `reserved_for_heartbeat` so heartbeats stay unblocked.
+pub proc (grl: &GatewayRateLimiter) wait_ms(now_ms: u64, is_heartbeat: bool): u64 {
+    mut limit: usize = GW_OUTBOUND_LIMIT;
+    if !is_heartbeat and grl.&.reserved_for_heartbeat < GW_OUTBOUND_LIMIT {
+        limit = GW_OUTBOUND_LIMIT - grl.&.reserved_for_heartbeat;
+    }
+
+    // Find oldest active timestamp and count active entries
+    mut active: usize = 0;
+    mut oldest_active: u64 = 0;
+    mut i: usize = 0;
+    while i < grl.&.count {
+        let idx: usize = (grl.&.head + i) % GW_OUTBOUND_LIMIT;
+        let ts: u64 = grl.&.timestamps[idx];
+        if ts + GW_OUTBOUND_WINDOW_MS > now_ms {
+            if active == 0 {
+                oldest_active = ts;
+            }
+            active = active + 1;
+        }
+        i = i + 1;
+    }
+
+    if active < limit {
+        return 0;
+    }
+    let expires_at: u64 = oldest_active + GW_OUTBOUND_WINDOW_MS;
+    if expires_at > now_ms {
+        return expires_at - now_ms;
+    }
+    return 0;
+}
+
+/// Records an outbound Gateway event timestamp at `now_ms`.
+pub proc (grl: &mut GatewayRateLimiter) record_send(now_ms: u64): void {
+    if grl.&.count < GW_OUTBOUND_LIMIT {
+        let slot: usize = (grl.&.head + grl.&.count) % GW_OUTBOUND_LIMIT;
+        grl.&.timestamps[slot] = now_ms;
+        grl.&.count = grl.&.count + 1;
+    } else {
+        grl.&.timestamps[grl.&.head] = now_ms;
+        grl.&.head = (grl.&.head + 1) % GW_OUTBOUND_LIMIT;
+    }
+}
+
+/// Tracks sequence number, heartbeat timing, session resume metadata, and outbound rate limiting.
 pub struct GatewaySession {
     pub seq: i64;
     pub heartbeat_interval_ms: u64;
@@ -26,6 +116,7 @@ pub struct GatewaySession {
     pub session_id: String;
     pub resume_gateway_url: String;
     pub ready: bool;
+    pub outbound_limiter: GatewayRateLimiter;
 }
 
 pub proc GatewaySession.init(): GatewaySession {
@@ -37,6 +128,7 @@ pub proc GatewaySession.init(): GatewaySession {
         .session_id = String.init(),
         .resume_gateway_url = String.init(),
         .ready = false,
+        .outbound_limiter = GatewayRateLimiter.init(),
     };
 }
 
@@ -113,6 +205,31 @@ pub proc extract_host_from_wss(url: str): str {
         rest = rest[0..colon_opt.unwrap()];
     }
     return rest;
+}
+
+/// Returns the hostname to connect to: `resume_gateway_url` host when resuming an
+/// existing session, or `default_host` when starting a fresh Identify session.
+pub proc (gs: &GatewaySession) active_gateway_host(default_host: str): String {
+    if gs.&.has_session() and gs.&.resume_gateway_url.len() > 0 {
+        let host: str = extract_host_from_wss(gs.&.resume_gateway_url.as_str());
+        if host.len > 0 {
+            return String.from_str(host);
+        }
+    }
+    return String.from_str(default_host);
+}
+
+/// Validates an outbound payload against Discord's 4,096-byte cap and checks the
+/// 120 events/60s outbound limiter. Returns `0` (and records the send) if ready
+/// to send now, or the required wait time in milliseconds if rate-limited.
+pub proc (gs: &mut GatewaySession) prepare_send(payload: str, now_ms: u64, is_heartbeat: bool): DiscordErr!u64 {
+    try validate_gateway_payload(payload);
+    let wait: u64 = gs.&.outbound_limiter.wait_ms(now_ms, is_heartbeat);
+    if wait > 0 {
+        return wait;
+    }
+    gs.&.outbound_limiter.record_send(now_ms);
+    return 0;
 }
 
 /// Parses `d.session_id` and `d.resume_gateway_url` from a `READY` dispatch JSON payload.
