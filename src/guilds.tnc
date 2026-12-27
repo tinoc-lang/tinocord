@@ -1,0 +1,747 @@
+//! Discord API v10 Guilds, Members, Timeouts, Roles & Bans (`tinocord.guilds`).
+//!
+//! Covers guild/member lookup, tri-state member modification (including timeouts
+//! via `communication_disabled_until`), kick, role CRUD with Discord's modern
+//! `colors` (primary/secondary/tertiary gradient) object, single bans, and
+//! `POST /guilds/{id}/bulk-ban` (up to 200 unique users).
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import std.string as s;
+import .error : DiscordErr;
+import .flags : GuildMemberFlags;
+import .permissions : Permissions;
+import .patch : PatchStr, PatchBool, PatchU64, PatchSnowflake, write_patch_str, write_patch_bool, write_patch_u64, write_patch_snowflake;
+import .rest : RestClient, HttpResponse, RequestOptions, utf8_char_count, map_http_status_err;
+
+pub const MAX_BAN_DELETE_SECONDS: u32 = 604800;
+pub const MAX_BULK_BAN_USERS: usize = 200;
+pub const MAX_NICKNAME_LEN: usize = 32;
+pub const MAX_ROLE_NAME_LEN: usize = 100;
+pub const MAX_MEMBERS_FETCH_LIMIT: u32 = 1000;
+
+// === Models ===
+
+pub struct GuildInfo {
+    pub id: String;
+    pub name: String;
+    pub owner_id: String;
+    pub description: String;
+    pub preferred_locale: String;
+    pub premium_tier: i64;
+    pub approximate_member_count: i64;
+}
+
+pub proc (g: &mut GuildInfo) deinit(): void {
+    g.&.id.deinit();
+    g.&.name.deinit();
+    g.&.owner_id.deinit();
+    g.&.description.deinit();
+    g.&.preferred_locale.deinit();
+}
+
+pub struct GuildMemberInfo {
+    pub user_id: String;
+    pub username: String;
+    pub nick: String;
+    pub communication_disabled_until: String;
+    pub joined_at: String;
+    pub deaf: bool;
+    pub mute: bool;
+    pub pending: bool;
+    pub flags: GuildMemberFlags;
+}
+
+pub proc (m: &mut GuildMemberInfo) deinit(): void {
+    m.&.user_id.deinit();
+    m.&.username.deinit();
+    m.&.nick.deinit();
+    m.&.communication_disabled_until.deinit();
+    m.&.joined_at.deinit();
+}
+
+/// Discord Role `colors` object (solid, two-stop gradient, or holographic).
+/// Pass `-1` for `secondary_color` / `tertiary_color` when absent/null.
+pub struct RoleColors {
+    pub primary_color: u32;
+    pub secondary_color: i64;
+    pub tertiary_color: i64;
+}
+
+pub proc RoleColors.solid(primary: u32): RoleColors {
+    return RoleColors {
+        .primary_color = primary,
+        .secondary_color = -1,
+        .tertiary_color = -1,
+    };
+}
+
+pub proc RoleColors.gradient(primary: u32, secondary: u32): RoleColors {
+    return RoleColors {
+        .primary_color = primary,
+        .secondary_color = @cast(i64, secondary),
+        .tertiary_color = -1,
+    };
+}
+
+pub struct RoleInfo {
+    pub id: String;
+    pub name: String;
+    pub color: u32;
+    pub colors: RoleColors;
+    pub hoist: bool;
+    pub position: i64;
+    pub permissions: Permissions;
+    pub managed: bool;
+    pub mentionable: bool;
+}
+
+pub proc (r: &mut RoleInfo) deinit(): void {
+    r.&.id.deinit();
+    r.&.name.deinit();
+}
+
+pub struct BulkBanResult {
+    pub banned_users: Vec(String);
+    pub failed_users: Vec(String);
+}
+
+pub proc (res: &mut BulkBanResult) deinit(): void {
+    mut i: usize = 0;
+    while i < res.&.banned_users.len() {
+        let sl = res.&.banned_users.as_mut_slice();
+        sl[i].deinit();
+        i = i + 1;
+    }
+    res.&.banned_users.deinit();
+    mut j: usize = 0;
+    while j < res.&.failed_users.len() {
+        let sl2 = res.&.failed_users.as_mut_slice();
+        sl2[j].deinit();
+        j = j + 1;
+    }
+    res.&.failed_users.deinit();
+}
+
+// === Path Builders ===
+
+pub proc path_guild(guild_id: str, with_counts: bool): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    if with_counts {
+        p.push_str("?with_counts=true");
+    }
+    return p;
+}
+
+pub proc path_guild_members(guild_id: str, limit: u32, after: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/members");
+    mut has_q: bool = false;
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > MAX_MEMBERS_FETCH_LIMIT {
+            lim = MAX_MEMBERS_FETCH_LIMIT;
+        }
+        p.push_str("?limit=");
+        p.push_u64(@cast(u64, lim));
+        has_q = true;
+    }
+    if after.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+        }
+        p.push_str("after=");
+        p.push_str(after);
+    }
+    return p;
+}
+
+pub proc path_guild_member(guild_id: str, user_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/members/");
+    p.push_str(user_id);
+    return p;
+}
+
+pub proc path_guild_member_role(guild_id: str, user_id: str, role_id: str): String {
+    mut p: String = path_guild_member(guild_id, user_id);
+    p.push_str("/roles/");
+    p.push_str(role_id);
+    return p;
+}
+
+pub proc path_guild_roles(guild_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/roles");
+    return p;
+}
+
+pub proc path_guild_role(guild_id: str, role_id: str): String {
+    mut p: String = path_guild_roles(guild_id);
+    p.push_byte(47);
+    p.push_str(role_id);
+    return p;
+}
+
+pub proc path_guild_bans(guild_id: str, limit: u32, before: str, after: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/bans");
+    mut has_q: bool = false;
+    if limit > 0 {
+        mut lim: u32 = limit;
+        if lim > 1000 {
+            lim = 1000;
+        }
+        p.push_str("?limit=");
+        p.push_u64(@cast(u64, lim));
+        has_q = true;
+    }
+    if before.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+            has_q = true;
+        }
+        p.push_str("before=");
+        p.push_str(before);
+    } else if after.len > 0 {
+        if has_q {
+            p.push_byte(38);
+        } else {
+            p.push_byte(63);
+        }
+        p.push_str("after=");
+        p.push_str(after);
+    }
+    return p;
+}
+
+pub proc path_guild_ban(guild_id: str, user_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/bans/");
+    p.push_str(user_id);
+    return p;
+}
+
+pub proc path_guild_bulk_ban(guild_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/bulk-ban");
+    return p;
+}
+
+// === Payload Builders ===
+
+/// Tri-state options for `PATCH /guilds/{gid}/members/{uid}`.
+pub struct ModifyMemberOptions {
+    pub nick: PatchStr;
+    pub mute: PatchBool;
+    pub deaf: PatchBool;
+    pub channel_id: PatchSnowflake;
+    pub communication_disabled_until: PatchStr;
+    pub flags: PatchU64;
+}
+
+pub proc ModifyMemberOptions.empty(): ModifyMemberOptions {
+    return ModifyMemberOptions {
+        .nick = PatchStr.unset(),
+        .mute = PatchBool.unset(),
+        .deaf = PatchBool.unset(),
+        .channel_id = PatchSnowflake.unset(),
+        .communication_disabled_until = PatchStr.unset(),
+        .flags = PatchU64.unset(),
+    };
+}
+
+/// Creates a timeout patch setting `communication_disabled_until` to an ISO8601 timestamp.
+pub proc ModifyMemberOptions.timeout(until_iso: str): ModifyMemberOptions {
+    mut opts: ModifyMemberOptions = ModifyMemberOptions.empty();
+    opts.communication_disabled_until = PatchStr.of(until_iso);
+    return opts;
+}
+
+/// Creates a patch clearing a member's active timeout (`"communication_disabled_until":null`).
+pub proc ModifyMemberOptions.clear_timeout(): ModifyMemberOptions {
+    mut opts: ModifyMemberOptions = ModifyMemberOptions.empty();
+    opts.communication_disabled_until = PatchStr.null_val();
+    return opts;
+}
+
+pub proc build_modify_member_body(opts: ModifyMemberOptions): DiscordErr!String {
+    if opts.nick.is_value() and utf8_char_count(opts.nick.value) > MAX_NICKNAME_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    write_patch_str(&mut w, "nick", opts.nick);
+    write_patch_bool(&mut w, "mute", opts.mute);
+    write_patch_bool(&mut w, "deaf", opts.deaf);
+    write_patch_snowflake(&mut w, "channel_id", opts.channel_id);
+    write_patch_str(&mut w, "communication_disabled_until", opts.communication_disabled_until);
+    write_patch_u64(&mut w, "flags", opts.flags);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Options for creating a role (`POST /guilds/{gid}/roles`).
+pub struct CreateRoleOptions {
+    pub name: str;
+    pub permissions: Permissions;
+    pub has_permissions: bool;
+    pub color: u32;
+    pub has_colors: bool;
+    pub colors: RoleColors;
+    pub hoist: bool;
+    pub mentionable: bool;
+    pub unicode_emoji: str;
+}
+
+pub proc CreateRoleOptions.simple(name: str, color: u32): CreateRoleOptions {
+    return CreateRoleOptions {
+        .name = name,
+        .permissions = Permissions.none(),
+        .has_permissions = false,
+        .color = color,
+        .has_colors = false,
+        .colors = RoleColors.solid(color),
+        .hoist = false,
+        .mentionable = false,
+        .unicode_emoji = "",
+    };
+}
+
+pub proc build_create_role_body(opts: CreateRoleOptions): DiscordErr!String {
+    if utf8_char_count(opts.name) > MAX_ROLE_NAME_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    if opts.name.len > 0 {
+        w.field_str("name", opts.name);
+    }
+    if opts.has_permissions {
+        mut p_s: String = opts.permissions.to_string();
+        defer p_s.deinit();
+        w.field_str("permissions", p_s.as_str());
+    }
+    if opts.has_colors {
+        w.key("colors");
+        w.begin_object();
+        w.field_u64("primary_color", @cast(u64, opts.colors.primary_color));
+        if opts.colors.secondary_color >= 0 {
+            w.field_i64("secondary_color", opts.colors.secondary_color);
+        } else {
+            w.field_null("secondary_color");
+        }
+        if opts.colors.tertiary_color >= 0 {
+            w.field_i64("tertiary_color", opts.colors.tertiary_color);
+        } else {
+            w.field_null("tertiary_color");
+        }
+        w.end_object();
+    } else if opts.color > 0 {
+        w.field_u64("color", @cast(u64, opts.color));
+    }
+    w.field_bool("hoist", opts.hoist);
+    w.field_bool("mentionable", opts.mentionable);
+    if opts.unicode_emoji.len > 0 {
+        w.field_str("unicode_emoji", opts.unicode_emoji);
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds the JSON body for `PUT /guilds/{gid}/bans/{uid}` (`delete_message_seconds` 0..604800).
+pub proc build_ban_body(delete_message_seconds: u32): DiscordErr!String {
+    if delete_message_seconds > MAX_BAN_DELETE_SECONDS {
+        return DiscordErr.InvalidArgument;
+    }
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_u64("delete_message_seconds", @cast(u64, delete_message_seconds));
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Deduplicates `user_ids`, enforces 1..200 count and `delete_message_seconds <= 604800`,
+/// and builds the JSON body for `POST /guilds/{gid}/bulk-ban`.
+pub proc build_bulk_ban_body(user_ids: []str, delete_message_seconds: u32): DiscordErr!String {
+    if delete_message_seconds > MAX_BAN_DELETE_SECONDS {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut unique: Vec(str) = Vec(str).init();
+    defer unique.deinit();
+
+    mut i: usize = 0;
+    while i < user_ids.len {
+        let uid: str = user_ids[i];
+        if uid.len > 0 {
+            mut dup: bool = false;
+            mut j: usize = 0;
+            while j < unique.len() {
+                if s.eq(unique.at(j), uid) {
+                    dup = true;
+                    break;
+                }
+                j = j + 1;
+            }
+            if !dup {
+                unique.push(uid);
+            }
+        }
+        i = i + 1;
+    }
+
+    if unique.len() == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if unique.len() > MAX_BULK_BAN_USERS {
+        return DiscordErr.PayloadTooLarge;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.key("user_ids");
+    w.begin_array();
+    mut k: usize = 0;
+    while k < unique.len() {
+        w.val_str(unique.at(k));
+        k = k + 1;
+    }
+    w.end_array();
+    if delete_message_seconds > 0 {
+        w.field_u64("delete_message_seconds", @cast(u64, delete_message_seconds));
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Parsers ===
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+proc opt_i64(obj: jv.JsonValue, key: str, def_val: i64): i64 {
+    let v = obj.get_i64(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return def_val;
+}
+
+proc opt_bool(obj: jv.JsonValue, key: str): bool {
+    let v = obj.get_bool(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return false;
+}
+
+pub proc parse_guild(json_body: str): DiscordErr!GuildInfo {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    return GuildInfo {
+        .id = String.from_str(opt_str(root, "id")),
+        .name = String.from_str(opt_str(root, "name")),
+        .owner_id = String.from_str(opt_str(root, "owner_id")),
+        .description = String.from_str(opt_str(root, "description")),
+        .preferred_locale = String.from_str(opt_str(root, "preferred_locale")),
+        .premium_tier = opt_i64(root, "premium_tier", 0),
+        .approximate_member_count = opt_i64(root, "approximate_member_count", 0),
+    };
+}
+
+pub proc parse_guild_member(json_body: str): DiscordErr!GuildMemberInfo {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    mut uid: str = "";
+    mut uname: str = "";
+    let u_opt = root.get("user");
+    if u_opt.is_some() {
+        let u: jv.JsonValue = u_opt.unwrap();
+        if u.is_object() {
+            uid = opt_str(u, "id");
+            uname = opt_str(u, "username");
+        }
+    }
+    let flags_i: i64 = opt_i64(root, "flags", 0);
+    mut flags_u: u64 = 0;
+    if flags_i > 0 {
+        flags_u = @cast(u64, flags_i);
+    }
+    return GuildMemberInfo {
+        .user_id = String.from_str(uid),
+        .username = String.from_str(uname),
+        .nick = String.from_str(opt_str(root, "nick")),
+        .communication_disabled_until = String.from_str(opt_str(root, "communication_disabled_until")),
+        .joined_at = String.from_str(opt_str(root, "joined_at")),
+        .deaf = opt_bool(root, "deaf"),
+        .mute = opt_bool(root, "mute"),
+        .pending = opt_bool(root, "pending"),
+        .flags = GuildMemberFlags.from_raw(flags_u),
+    };
+}
+
+pub proc parse_role(json_body: str): DiscordErr!RoleInfo {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    let color_u: u32 = @cast(u32, opt_i64(root, "color", 0));
+    mut colors: RoleColors = RoleColors.solid(color_u);
+    let c_opt = root.get("colors");
+    if c_opt.is_some() {
+        let c: jv.JsonValue = c_opt.unwrap();
+        if c.is_object() {
+            colors.primary_color = @cast(u32, opt_i64(c, "primary_color", @cast(i64, color_u)));
+            colors.secondary_color = opt_i64(c, "secondary_color", -1);
+            colors.tertiary_color = opt_i64(c, "tertiary_color", -1);
+        }
+    }
+
+    let perm_s: str = opt_str(root, "permissions");
+    mut perms: Permissions = Permissions.none();
+    if perm_s.len > 0 {
+        perms = Permissions.parse(perm_s) catch Permissions.none();
+    }
+
+    return RoleInfo {
+        .id = String.from_str(opt_str(root, "id")),
+        .name = String.from_str(opt_str(root, "name")),
+        .color = color_u,
+        .colors = colors,
+        .hoist = opt_bool(root, "hoist"),
+        .position = opt_i64(root, "position", 0),
+        .permissions = perms,
+        .managed = opt_bool(root, "managed"),
+        .mentionable = opt_bool(root, "mentionable"),
+    };
+}
+
+pub proc parse_bulk_ban_result(json_body: str): DiscordErr!BulkBanResult {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+
+    mut banned: Vec(String) = Vec(String).init();
+    mut failed: Vec(String) = Vec(String).init();
+
+    let b_opt = root.get("banned_users");
+    if b_opt.is_some() {
+        let arr: jv.JsonValue = b_opt.unwrap();
+        if arr.is_array() {
+            mut i: usize = 0;
+            while i < arr.len() {
+                let el = arr.at(i);
+                if el.is_some() {
+                    let s_opt = el.unwrap().as_str();
+                    if s_opt.is_some() {
+                        banned.push(String.from_str(s_opt.unwrap()));
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    let f_opt = root.get("failed_users");
+    if f_opt.is_some() {
+        let arr: jv.JsonValue = f_opt.unwrap();
+        if arr.is_array() {
+            mut i: usize = 0;
+            while i < arr.len() {
+                let el = arr.at(i);
+                if el.is_some() {
+                    let s_opt = el.unwrap().as_str();
+                    if s_opt.is_some() {
+                        failed.push(String.from_str(s_opt.unwrap()));
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    return BulkBanResult {
+        .banned_users = banned,
+        .failed_users = failed,
+    };
+}
+
+// === REST Calls ===
+
+pub proc get_guild(client: RestClient, guild_id: str, with_counts: bool): DiscordErr!GuildInfo {
+    mut path: String = path_guild(guild_id, with_counts);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_guild(resp.body.as_str());
+}
+
+pub proc get_guild_member(client: RestClient, guild_id: str, user_id: str): DiscordErr!GuildMemberInfo {
+    mut path: String = path_guild_member(guild_id, user_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_guild_member(resp.body.as_str());
+}
+
+pub proc modify_guild_member(client: RestClient, guild_id: str, user_id: str, opts: ModifyMemberOptions, audit_reason: str): DiscordErr!GuildMemberInfo {
+    mut path: String = path_guild_member(guild_id, user_id);
+    defer path.deinit();
+    mut body: String = try build_modify_member_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_guild_member(resp.body.as_str());
+}
+
+pub proc kick_guild_member(client: RestClient, guild_id: str, user_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_member(guild_id, user_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc add_member_role(client: RestClient, guild_id: str, user_id: str, role_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_member_role(guild_id, user_id, role_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PUT", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc remove_member_role(client: RestClient, guild_id: str, user_id: str, role_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_member_role(guild_id, user_id, role_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc create_guild_role(client: RestClient, guild_id: str, opts: CreateRoleOptions, audit_reason: str): DiscordErr!RoleInfo {
+    mut path: String = path_guild_roles(guild_id);
+    defer path.deinit();
+    mut body: String = try build_create_role_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_role(resp.body.as_str());
+}
+
+pub proc delete_guild_role(client: RestClient, guild_id: str, role_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_role(guild_id, role_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc ban_guild_member(client: RestClient, guild_id: str, user_id: str, delete_message_seconds: u32, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_ban(guild_id, user_id);
+    defer path.deinit();
+    mut body: String = try build_ban_body(delete_message_seconds);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PUT", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc unban_guild_member(client: RestClient, guild_id: str, user_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_guild_ban(guild_id, user_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc bulk_ban_guild_members(client: RestClient, guild_id: str, user_ids: []str, delete_message_seconds: u32, audit_reason: str): DiscordErr!BulkBanResult {
+    mut path: String = path_guild_bulk_ban(guild_id);
+    defer path.deinit();
+    mut body: String = try build_bulk_ban_body(user_ids, delete_message_seconds);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_bulk_ban_result(resp.body.as_str());
+}

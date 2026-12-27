@@ -1,0 +1,131 @@
+//! Phase 9 (v0.2.0) built-in `#test` suite for tinocord:
+//! Guilds, Members, Timeouts, Roles (with `colors`), and Bans / `bulk-ban` (`src/guilds.tnc`).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.permissions : Permissions, PERM_MANAGE_MESSAGES, PERM_MODERATE_MEMBERS;
+import ..src.patch : PatchStr, PatchBool;
+import ..src.guilds as gd;
+import ..src.guilds : GuildInfo, GuildMemberInfo, RoleColors, RoleInfo, BulkBanResult, ModifyMemberOptions, CreateRoleOptions, MAX_BAN_DELETE_SECONDS;
+
+proc bulk_ban_fails(ids: []str, secs: u32): bool {
+    mut b: String = gd.build_bulk_ban_body(ids, secs) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+#test "v2 phase9: member timeout, clear_timeout, and nickname guard"
+proc test_member_modify_and_timeout(): void {
+    mut to_body: String = gd.build_modify_member_body(ModifyMemberOptions.timeout("2026-12-28T00:00:00Z")) catch {
+        @assert(false);
+        return;
+    };
+    defer to_body.deinit();
+    @assert(s.contains(to_body.as_str(), "\"communication_disabled_until\":\"2026-12-28T00:00:00Z\""));
+
+    mut clr_body: String = gd.build_modify_member_body(ModifyMemberOptions.clear_timeout()) catch {
+        @assert(false);
+        return;
+    };
+    defer clr_body.deinit();
+    @assert(s.contains(clr_body.as_str(), "\"communication_disabled_until\":null"));
+
+    mut m_opts: ModifyMemberOptions = ModifyMemberOptions.empty();
+    m_opts.nick = PatchStr.of("Moderator");
+    m_opts.mute = PatchBool.of(true);
+    mut m_body: String = gd.build_modify_member_body(m_opts) catch {
+        @assert(false);
+        return;
+    };
+    defer m_body.deinit();
+    @assert(s.contains(m_body.as_str(), "\"nick\":\"Moderator\""));
+    @assert(s.contains(m_body.as_str(), "\"mute\":true"));
+}
+
+#test "v2 phase9: role creation with modern colors gradient and permissions"
+proc test_role_colors_and_parser(): void {
+    mut opts: CreateRoleOptions = CreateRoleOptions.simple("Staff", 0x5865F2);
+    opts.has_permissions = true;
+    opts.permissions = Permissions.from_raw(PERM_MANAGE_MESSAGES | PERM_MODERATE_MEMBERS);
+    opts.has_colors = true;
+    opts.colors = RoleColors.gradient(0x5865F2, 0xEB459E);
+    opts.hoist = true;
+
+    mut body: String = gd.build_create_role_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"name\":\"Staff\""));
+    @assert(s.contains(body.as_str(), "\"primary_color\":5793266"));
+    @assert(s.contains(body.as_str(), "\"secondary_color\":15418782"));
+    @assert(s.contains(body.as_str(), "\"tertiary_color\":null"));
+
+    let raw_role: str = "{\"id\":\"900\",\"name\":\"Staff\",\"color\":5793266,\"colors\":{\"primary_color\":5793266,\"secondary_color\":15418782,\"tertiary_color\":null},\"hoist\":true,\"position\":4,\"permissions\":\"1099511635968\",\"managed\":false,\"mentionable\":true}";
+    mut r: RoleInfo = gd.parse_role(raw_role) catch {
+        @assert(false);
+        return;
+    };
+    defer r.deinit();
+    @assert(s.eq(r.name.as_str(), "Staff"));
+    @assert(r.colors.primary_color == 5793266);
+    @assert(r.colors.secondary_color == 15418782);
+    @assert(r.colors.tertiary_color == -1);
+    @assert(r.permissions.has(PERM_MODERATE_MEMBERS));
+}
+
+#test "v2 phase9: bulk-ban deduplication, 604800s guard, and response parser"
+proc test_bans_and_bulk_ban(): void {
+    mut ids: [3]str = ["111", "111", "222"];
+    mut bb: String = gd.build_bulk_ban_body(ids[0..3], 86400) catch {
+        @assert(false);
+        return;
+    };
+    defer bb.deinit();
+    @assert(s.eq(bb.as_str(), "{\"user_ids\":[\"111\",\"222\"],\"delete_message_seconds\":86400}"));
+
+    @assert(bulk_ban_fails(ids[0..3], MAX_BAN_DELETE_SECONDS + 1));
+
+    let raw_res: str = "{\"banned_users\":[\"111\"],\"failed_users\":[\"222\"]}";
+    mut res: BulkBanResult = gd.parse_bulk_ban_result(raw_res) catch {
+        @assert(false);
+        return;
+    };
+    defer res.deinit();
+    @assert(res.banned_users.len() == 1);
+    @assert(res.failed_users.len() == 1);
+    @assert(s.eq(res.banned_users.at(0).as_str(), "111"));
+    @assert(s.eq(res.failed_users.at(0).as_str(), "222"));
+}
+
+#test "v2 phase9: guild and member parsers and paths"
+proc test_guild_and_member_parsers(): void {
+    mut pg: String = gd.path_guild("100", true);
+    defer pg.deinit();
+    @assert(s.eq(pg.as_str(), "/guilds/100?with_counts=true"));
+
+    mut pbb: String = gd.path_guild_bulk_ban("100");
+    defer pbb.deinit();
+    @assert(s.eq(pbb.as_str(), "/guilds/100/bulk-ban"));
+
+    let raw_g: str = "{\"id\":\"100\",\"name\":\"Tinoc Guild\",\"owner_id\":\"1\",\"preferred_locale\":\"en-US\",\"premium_tier\":2,\"approximate_member_count\":420}";
+    mut g: GuildInfo = gd.parse_guild(raw_g) catch {
+        @assert(false);
+        return;
+    };
+    defer g.deinit();
+    @assert(s.eq(g.name.as_str(), "Tinoc Guild"));
+    @assert(g.approximate_member_count == 420);
+
+    let raw_m: str = "{\"user\":{\"id\":\"42\",\"username\":\"dev\"},\"nick\":\"Builder\",\"communication_disabled_until\":\"2026-12-28T00:00:00Z\",\"deaf\":false,\"mute\":false,\"pending\":false,\"flags\":2}";
+    mut m: GuildMemberInfo = gd.parse_guild_member(raw_m) catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    @assert(s.eq(m.user_id.as_str(), "42"));
+    @assert(s.eq(m.nick.as_str(), "Builder"));
+    @assert(m.flags.bits == 2);
+}
