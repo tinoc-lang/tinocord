@@ -41,6 +41,10 @@ import .state : BotState, BOT_NAME, BOT_VERSION, DEFAULT_PREFIX;
 import .parser as pr;
 import .parser : ParsedCommand, ParsedButtonId;
 import .ui;
+import .mod_messages as m_msg;
+import .mod_polls as m_poll;
+import ...src.polls as polls;
+import ...src.polls : PollAnswerInput, PollCreate, POLL_LAYOUT_DEFAULT;
 
 // Global runtime state pointer initialized in `main()` before starting the gateway loop.
 mut G_STATE_PTR: *mut BotState = nullptr;
@@ -342,6 +346,42 @@ proc on_message(rest: RestClient, msg: &MessageEvent): void {
         handle_prefix_clearwarns(rest, msg, &pc);
     } else if s.eq(cmd, "confirm-demo") {
         handle_prefix_confirm_demo(rest, msg, &pc);
+    } else if s.eq(cmd, "say") {
+        m_msg.handle_say(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "reply") {
+        m_msg.handle_reply(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "forward") {
+        m_msg.handle_forward(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "edit") {
+        m_msg.handle_edit(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "pin") {
+        m_msg.handle_pin(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "unpin") {
+        m_msg.handle_pin(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "pins") {
+        m_msg.handle_pins(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "crosspost") {
+        m_msg.handle_crosspost(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "typing") {
+        m_msg.handle_typing(rest, &mut G_STATE_PTR.*, msg);
+    } else if s.eq(cmd, "upload") {
+        m_msg.handle_upload(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "purge") {
+        m_msg.handle_purge_request(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "poll") {
+        m_poll.handle_poll(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "endpoll") {
+        m_poll.handle_endpoll(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "voters") {
+        m_poll.handle_voters(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "react") {
+        m_poll.handle_react(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "unreact") {
+        m_poll.handle_react(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "clearreacts") {
+        m_poll.handle_clearreacts(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "superreacts") {
+        m_poll.handle_superreacts(rest, &mut G_STATE_PTR.*, msg, &pc);
     }
 }
 
@@ -401,11 +441,37 @@ proc handle_button_click(rest: RestClient, interaction: &InteractionEvent): void
 
         let u_idx: usize = @cast(usize, idx);
         let rec = G_STATE_PTR.*.confirms.at(u_idx);
+        mut kind_copy: String = String.from_str(rec.action_kind.as_str());
+        defer kind_copy.deinit();
         mut target_copy: String = String.from_str(rec.target_spec.as_str());
         defer target_copy.deinit();
+        mut ch_copy: String = String.from_str(rec.channel_id.as_str());
+        defer ch_copy.deinit();
+        mut reason_copy: String = String.from_str(rec.reason.as_str());
+        defer reason_copy.deinit();
         G_STATE_PTR.*.consume_confirm(u_idx);
 
         if s.eq(bid.action.as_str(), "yes") {
+            if s.eq(kind_copy.as_str(), "purge") {
+                let deleted: usize = m_msg.execute_confirmed_purge(rest, &mut G_STATE_PTR.*, ch_copy.as_str(), target_copy.as_str(), reason_copy.as_str()) catch {
+                    mut err_e: Embed = ui.embed_error("Bulk-Delete Failed", "Discord rejected the bulk-delete request (check `MANAGE_MESSAGES` or message ages).");
+                    defer err_e.deinit();
+                    ui.update_interaction_embed_clear_components(rest, interaction, &err_e) catch {};
+                    return;
+                };
+                mut desc: String = String.from_str("Bulk-deleted **");
+                desc.push_u64(@cast(u64, deleted));
+                desc.push_str("** message(s) by <@");
+                desc.push_str(interaction.&.user_id.as_str());
+                desc.push_str(">.");
+                defer desc.deinit();
+                mut ok_e: Embed = ui.embed_success("Purge Complete", desc.as_str());
+                defer ok_e.deinit();
+                ui.update_interaction_embed_clear_components(rest, interaction, &ok_e) catch {
+                    G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+                };
+                return;
+            }
             mut desc: String = String.from_str("Confirmed action on `");
             desc.push_str(target_copy.as_str());
             desc.push_str("` by <@");
@@ -500,6 +566,35 @@ proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
         return;
     }
 
+    if s.eq(name, "quickpoll") {
+        let question: str = interaction.&.get_option("question");
+        let opt1: str = interaction.&.get_option("option1");
+        let opt2: str = interaction.&.get_option("option2");
+        if question.len == 0 or opt1.len == 0 or opt2.len == 0 {
+            ix.reply_interaction(rest, interaction, "Provide a question and two options.", true) catch {};
+            return;
+        }
+        let ans: [2]PollAnswerInput = [
+            m_poll.parse_poll_answer_spec(opt1),
+            m_poll.parse_poll_answer_spec(opt2),
+        ];
+        let p_req: PollCreate = PollCreate {
+            .question = question,
+            .answers = ans[0..2],
+            .duration_hours = 24,
+            .allow_multiselect = false,
+            .layout_type = POLL_LAYOUT_DEFAULT,
+        };
+        mut sent = polls.send_poll(rest, interaction.&.channel_id.as_str(), "", p_req) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            ix.reply_interaction(rest, interaction, "Failed to post poll (check SEND_POLLS permission).", true) catch {};
+            return;
+        };
+        sent.deinit();
+        ix.reply_interaction(rest, interaction, "Poll created!", true) catch {};
+        return;
+    }
+
     ix.reply_interaction(rest, interaction, "Unknown slash command.", true) catch {};
 }
 
@@ -539,7 +634,18 @@ proc register_m1_commands(rest: RestClient, app_id: str, guild_id: str): void {
     };
     r4.deinit();
 
-    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo");
+    mut poll_cmd: SlashCommand = SlashCommand.init("quickpoll", "Create a quick 2-option Discord poll");
+    defer poll_cmd.deinit();
+    poll_cmd.add_option(OPT_STRING, "question", "Poll question", true);
+    poll_cmd.add_option(OPT_STRING, "option1", "First option (or emoji|text)", true);
+    poll_cmd.add_option(OPT_STRING, "option2", "Second option (or emoji|text)", true);
+    mut r5 = cmds.register_guild_command(rest, app_id, guild_id, &poll_cmd) catch {
+        io.println("[tinoguard] warning: could not register /quickpoll");
+        return;
+    };
+    r5.deinit();
+
+    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll");
 }
 
 pub proc main(): i32 {

@@ -218,8 +218,8 @@ pub proc build_help_embed(page_raw: u32, prefix: str): Embed {
     } else if page == 2 {
         e.set_title("TinoGuard Help — Messages, Uploads & Polls (M2)");
         e.set_description("Exercises Phases 3, 5, and 6: multipart uploads, replies/forwards, pins, bulk-delete, and Polls.");
-        e.add_field("Messages & Files (Upcoming M2)", "`!say`, `!reply`, `!forward`, `!edit`, `!pins`, `!pin`, `!unpin`, `!purge`, `!crosspost`, `!upload`", false);
-        e.add_field("Reactions & Polls (Upcoming M2)", "`!poll`, `!endpoll`, `!voters`, `!react`, `!superreact`, `!clearreacts`", false);
+        e.add_field("Messages & Files (Live in M2)", "`!say`, `!reply`, `!forward`, `!edit`, `!pins`, `!pin`, `!unpin`, `!purge`, `!crosspost`, `!typing`, `!upload`", false);
+        e.add_field("Reactions & Polls (Live in M2)", "`!poll`, `/quickpoll`, `!endpoll`, `!voters`, `!react`, `!unreact`, `!clearreacts`, `!superreacts`", false);
     } else if page == 3 {
         e.set_title("TinoGuard Help — Channels, Permissions & Threads (M3)");
         e.set_description("Exercises Phases 1, 7, and 8: 64-bit permission math, overwrites, invites, and Forum/Media threads.");

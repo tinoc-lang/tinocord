@@ -1,0 +1,103 @@
+//! TinoGuard Milestone 2 built-in `#test` suite:
+//! Tests `examples/tinoguard/mod_messages.tnc` and `examples/tinoguard/mod_polls.tnc`.
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ..src.snowflake : DISCORD_EPOCH_MS;
+import ..src.polls : PollAnswerInput;
+import ..src.multipart : MultipartForm;
+import ..examples.tinoguard.mod_messages as m_msg;
+import ..examples.tinoguard.mod_polls as m_poll;
+
+proc make_snowflake_str(ts_ms: u64): String {
+    let raw: u64 = (ts_ms - DISCORD_EPOCH_MS) << 22;
+    mut out: String = String.from_str("");
+    out.push_u64(raw);
+    return out;
+}
+
+#test "tinoguard m2: extract_purgeable_message_ids filters <14d, excludes trigger, and CSV roundtrips"
+proc test_m2_purge_helpers(): void {
+    let now_ms: u64 = 1798000000000;
+    let one_day_ms: u64 = 86400000;
+    mut fresh1: String = make_snowflake_str(now_ms - one_day_ms);
+    defer fresh1.deinit();
+    mut fresh2: String = make_snowflake_str(now_ms - one_day_ms * 2);
+    defer fresh2.deinit();
+    mut trigger_id: String = make_snowflake_str(now_ms - 1000);
+    defer trigger_id.deinit();
+    mut old_id: String = make_snowflake_str(now_ms - one_day_ms * 20);
+    defer old_id.deinit();
+
+    mut json: String = String.from_str("[{\"id\":\"");
+    json.push_str(trigger_id.as_str());
+    json.push_str("\"},{\"id\":\"");
+    json.push_str(fresh1.as_str());
+    json.push_str("\"},{\"id\":\"");
+    json.push_str(old_id.as_str());
+    json.push_str("\"},{\"id\":\"");
+    json.push_str(fresh2.as_str());
+    json.push_str("\"}]");
+    defer json.deinit();
+
+    mut ids: Vec(String) = m_msg.extract_purgeable_message_ids(json.as_str(), now_ms, trigger_id.as_str(), 10);
+    defer {
+        mut i: usize = 0;
+        while i < ids.len() {
+            mut x = ids.at(i);
+            x.deinit();
+            i = i + 1;
+        }
+        ids.deinit();
+    }
+    @assert(ids.len() == 2);
+
+    mut csv: String = m_msg.join_ids_csv(&ids);
+    defer csv.deinit();
+    @assert(s.contains(csv.as_str(), fresh1.as_str()));
+    @assert(s.contains(csv.as_str(), fresh2.as_str()));
+    @assert(!s.contains(csv.as_str(), old_id.as_str()));
+    @assert(!s.contains(csv.as_str(), trigger_id.as_str()));
+
+    mut split: Vec(String) = m_msg.split_ids_csv(csv.as_str());
+    defer {
+        mut i: usize = 0;
+        while i < split.len() {
+            mut x = split.at(i);
+            x.deinit();
+            i = i + 1;
+        }
+        split.deinit();
+    }
+    @assert(split.len() == 2);
+}
+
+#test "tinoguard m2: build_text_upload_form produces multipart payload_json + SPOILER_ file"
+proc test_m2_upload_form(): void {
+    mut form: MultipartForm = m_msg.build_text_upload_form("notes.txt", "hello tinocord", "Secret log", true) catch {
+        @assert(false);
+        return;
+    };
+    defer form.deinit();
+    let body: str = form.body.as_str();
+    @assert(s.contains(body, "name=\"payload_json\""));
+    @assert(s.contains(body, "SPOILER_notes.txt"));
+    @assert(s.contains(body, "Secret log"));
+    @assert(s.contains(body, "hello tinocord"));
+}
+
+#test "tinoguard m2: poll emoji|text parser and reaction user array counter"
+proc test_m2_poll_helpers(): void {
+    let a1: PollAnswerInput = m_poll.parse_poll_answer_spec("🔥|Tinoc Language");
+    @assert(s.eq(a1.text, "Tinoc Language"));
+    @assert(s.eq(a1.emoji_name, "🔥"));
+
+    let a2: PollAnswerInput = m_poll.parse_poll_answer_spec("Plain option");
+    @assert(s.eq(a2.text, "Plain option"));
+    @assert(a2.emoji_name.len == 0);
+
+    let cnt: usize = m_poll.count_reaction_users_json("[{\"id\":\"1\"},{\"id\":\"2\"},{\"id\":\"3\"}]");
+    @assert(cnt == 3);
+    @assert(m_poll.count_reaction_users_json("[]") == 0);
+}

@@ -1,0 +1,391 @@
+//! TinoGuard Milestone 2 — Reactions & Polls API (`examples/tinoguard/mod_polls.tnc`).
+//!
+//! Live-tests `tinocord` v0.2.0 Phase 6:
+//! - `!poll "<question>" "<opt1>" "<opt2>" ... [--hours <1-768>] [--multi]`
+//!   (supports `"🔥|Fire"` syntax to attach a Unicode emoji to an answer)
+//! - `!endpoll <message_id>`
+//! - `!voters <message_id> <answer_id> [limit]`
+//! - `!react <message_id> <emoji>` / `!unreact <message_id> <emoji>`
+//! - `!clearreacts <message_id> [emoji]`
+//! - `!superreacts <message_id> <emoji> [limit]`
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.string as s;
+import ...src.rest : RestClient, HttpResponse;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.polls as polls;
+import ...src.polls : PollAnswerInput, PollCreate, PollVotersPage, POLL_LAYOUT_DEFAULT, POLL_MIN_ANSWERS, POLL_MAX_ANSWERS, POLL_MIN_DURATION_HOURS, POLL_MAX_DURATION_HOURS, REACTION_BURST;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .ui;
+
+// === Pure Helpers (Unit-Testable) ===
+
+/// Parses an answer specification:
+/// - `"🔥|Fire"` -> `PollAnswerInput.with_unicode_emoji("Fire", "🔥")`
+/// - `"Just text"` -> `PollAnswerInput.text_only("Just text")`
+pub proc parse_poll_answer_spec(raw: str): PollAnswerInput {
+    let pipe_opt = s.index_of_byte(raw, 124); // '|'
+    if pipe_opt.is_some() {
+        let idx: usize = pipe_opt.unwrap();
+        if idx > 0 and idx + 1 < raw.len {
+            let emoji_part: str = s.trim(raw[0..idx]);
+            let text_part: str = s.trim(raw[idx + 1..raw.len]);
+            if emoji_part.len > 0 and text_part.len > 0 {
+                return PollAnswerInput.with_unicode_emoji(text_part, emoji_part);
+            }
+        }
+    }
+    return PollAnswerInput.text_only(s.trim(raw));
+}
+
+/// Counts how many users appear in a raw JSON array from `GET /reactions/{emoji}`.
+pub proc count_reaction_users_json(json_array: str): usize {
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_array) catch {
+        return 0;
+    };
+    if !root.is_array() {
+        return 0;
+    }
+    return root.len();
+}
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Poll Command Handlers ===
+
+pub proc handle_poll(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let argc: usize = pc.&.arg_count();
+    if argc < 2 {
+        send_err(rest, st, ch_id, "Poll Usage", "Usage: `!poll \"<question>\" \"<option1>\" \"<option2>\" ... [--hours 24] [--multi]`\nTip: prefix an option with `emoji|text`, e.g. `\"🔥|Fire\"`.");
+        return;
+    }
+
+    let ans_count: usize = argc - 1;
+    if ans_count < POLL_MIN_ANSWERS or ans_count > POLL_MAX_ANSWERS {
+        send_err(rest, st, ch_id, "Invalid Answer Count", "Discord polls require between **1** and **10** answers.");
+        return;
+    }
+
+    mut duration: u32 = 24;
+    mut hrs_flag: String = pc.&.get_flag("hours");
+    if hrs_flag.len() > 0 {
+        let h_i64: i64 = pr.parse_u64_str(hrs_flag.as_str());
+        if h_i64 >= @cast(i64, POLL_MIN_DURATION_HOURS) and h_i64 <= @cast(i64, POLL_MAX_DURATION_HOURS) {
+            duration = @cast(u32, h_i64);
+        } else {
+            hrs_flag.deinit();
+            send_err(rest, st, ch_id, "Invalid Duration", "Poll duration must be between **1** and **768** hours (32 days).");
+            return;
+        }
+    }
+    hrs_flag.deinit();
+
+    let allow_multi: bool = pc.&.has_flag("multi");
+
+    mut q_str: String = pc.&.arg(0);
+    defer q_str.deinit();
+
+    // Keep owned Strings alive for the duration of `send_poll`
+    mut raw_ans: [10]String = [
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+        String.from_str(""),
+    ];
+    defer {
+        mut d: usize = 0;
+        while d < 10 {
+            raw_ans[d].deinit();
+            d = d + 1;
+        }
+    }
+
+    mut ans_inputs: [10]PollAnswerInput = [PollAnswerInput.text_only(""); 10];
+    mut i: usize = 0;
+    while i < ans_count {
+        raw_ans[i].deinit();
+        raw_ans[i] = pc.&.arg(i + 1);
+        ans_inputs[i] = parse_poll_answer_spec(raw_ans[i].as_str());
+        i = i + 1;
+    }
+
+    let poll_req: PollCreate = PollCreate {
+        .question = q_str.as_str(),
+        .answers = ans_inputs[0..ans_count],
+        .duration_hours = duration,
+        .allow_multiselect = allow_multi,
+        .layout_type = POLL_LAYOUT_DEFAULT,
+    };
+
+    polls.validate_poll(poll_req) catch {
+        send_err(rest, st, ch_id, "Poll Validation Failed", "Check question (<=300 chars), answer length (<=55 chars), and duration (1..768h).");
+        return;
+    };
+
+    mut sent = polls.send_poll(rest, ch_id, "", poll_req) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Poll Failed", "Discord rejected the poll (check `SEND_POLLS` permission).");
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_endpoll(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Message ID", "Usage: `!endpoll <poll_message_id>`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a numeric Snowflake message ID.");
+        return;
+    }
+
+    mut sent = polls.end_poll(rest, ch_id, target_id.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "End Poll Failed", "Could not expire poll (bots can only expire their own active polls).");
+        return;
+    };
+    sent.deinit();
+    send_ok(rest, st, ch_id, "Poll Expired", "Ended the poll immediately via `POST /polls/{id}/expire`.");
+}
+
+pub proc handle_voters(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!voters <poll_message_id> <answer_id_1_to_10> [limit]`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake message ID.");
+        return;
+    }
+
+    mut a1: String = pc.&.arg(1);
+    let ans_i64: i64 = pr.parse_u64_str(a1.as_str());
+    a1.deinit();
+    if ans_i64 < 1 or ans_i64 > 10 {
+        send_err(rest, st, ch_id, "Invalid Answer ID", "Answer ID must be between **1** and **10**.");
+        return;
+    }
+
+    mut limit: u32 = 25;
+    if pc.&.arg_count() >= 3 {
+        mut a2: String = pc.&.arg(2);
+        let lim_i64: i64 = pr.parse_u64_str(a2.as_str());
+        a2.deinit();
+        if lim_i64 >= 1 and lim_i64 <= 100 {
+            limit = @cast(u32, lim_i64);
+        }
+    }
+
+    mut page: PollVotersPage = polls.get_poll_answer_voters(rest, ch_id, target_id.as_str(), @cast(u32, ans_i64), "", limit) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Voters Lookup Failed", "Could not fetch voters for that poll answer.");
+        return;
+    };
+    defer page.deinit();
+
+    mut desc: String = String.from_str("");
+    defer desc.deinit();
+    if page.users.len() == 0 {
+        desc.push_str("No votes recorded for this answer yet.");
+    } else {
+        mut i: usize = 0;
+        while i < page.users.len() {
+            let v = page.users.at(i);
+            if i > 0 {
+                desc.push_str(", ");
+            }
+            desc.push_str("<@");
+            desc.push_str(v.id.as_str());
+            desc.push_str("> (");
+            desc.push_str(v.username.as_str());
+            desc.push_str(")");
+            i = i + 1;
+        }
+    }
+
+    mut e: Embed = ui.embed_info("Poll Answer Voters", desc.as_str());
+    defer e.deinit();
+    mut cnt_s: String = String.from_str("");
+    cnt_s.push_u64(@cast(u64, page.users.len()));
+    e.add_field("Voter Count", cnt_s.as_str(), true);
+    cnt_s.deinit();
+
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Reaction Command Handlers ===
+
+pub proc handle_react(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, remove_own: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        if remove_own {
+            send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!unreact <message_id> <emoji>`");
+        } else {
+            send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!react <message_id> <emoji>` (Unicode or `name:id`)");
+        }
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake message ID.");
+        return;
+    }
+    mut emoji: String = pc.&.arg(1);
+    defer emoji.deinit();
+
+    if remove_own {
+        polls.delete_own_reaction(rest, ch_id, target_id.as_str(), emoji.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Remove Reaction Failed", "Could not remove bot reaction.");
+            return;
+        };
+    } else {
+        polls.add_reaction_emoji(rest, ch_id, target_id.as_str(), emoji.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Add Reaction Failed", "Could not add reaction (check emoji format and `ADD_REACTIONS`).");
+            return;
+        };
+    }
+}
+
+pub proc handle_clearreacts(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Message ID", "Usage: `!clearreacts <message_id> [emoji]`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake message ID.");
+        return;
+    }
+
+    if pc.&.arg_count() >= 2 {
+        mut emoji: String = pc.&.arg(1);
+        defer emoji.deinit();
+        polls.delete_all_reactions_for_emoji(rest, ch_id, target_id.as_str(), emoji.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Clear Reactions Failed", "Check `MANAGE_MESSAGES` permission.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Reactions Cleared", "Cleared all reactions for the specified emoji.");
+    } else {
+        polls.delete_all_reactions(rest, ch_id, target_id.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Clear Reactions Failed", "Check `MANAGE_MESSAGES` permission.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "All Reactions Cleared", "Removed all reactions from the message.");
+    }
+}
+
+pub proc handle_superreacts(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!superreacts <message_id> <emoji> [limit]`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake message ID.");
+        return;
+    }
+    mut emoji: String = pc.&.arg(1);
+    defer emoji.deinit();
+
+    mut limit: u32 = 25;
+    if pc.&.arg_count() >= 3 {
+        mut a2: String = pc.&.arg(2);
+        let lim_i64: i64 = pr.parse_u64_str(a2.as_str());
+        a2.deinit();
+        if lim_i64 >= 1 and lim_i64 <= 100 {
+            limit = @cast(u32, lim_i64);
+        }
+    }
+
+    mut resp: HttpResponse = polls.get_reaction_users_raw(rest, ch_id, target_id.as_str(), emoji.as_str(), REACTION_BURST, "", limit) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Lookup Failed", "Could not fetch super-reaction users.");
+        return;
+    };
+    defer resp.deinit();
+    if !resp.is_ok() {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Lookup Rejected", "Discord rejected the super-reaction query.");
+        return;
+    }
+
+    let cnt: usize = count_reaction_users_json(resp.body.as_str());
+    mut desc: String = String.from_str("Found **");
+    desc.push_u64(@cast(u64, cnt));
+    desc.push_str("** super-reaction (burst) user(s) for ");
+    desc.push_str(emoji.as_str());
+    desc.push_str(".");
+    defer desc.deinit();
+
+    mut e: Embed = ui.embed_info("Super-Reactions (type=1)", desc.as_str());
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}

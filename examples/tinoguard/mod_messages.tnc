@@ -1,0 +1,587 @@
+//! TinoGuard Milestone 2 — Messages, Pins, Safe Bulk-Delete & Multipart Uploads (`examples/tinoguard/mod_messages.tnc`).
+//!
+//! Live-tests `tinocord` v0.2.0 Phases 3 & 5:
+//! - `!say <text> [--allow-mentions none|users|all] [--suppress-embeds] [--silent]`
+//! - `!reply <msg_id> <text>`
+//! - `!forward <msg_id> [--channel <#ch>]`
+//! - `!edit <msg_id> <new_text>`
+//! - `!pin <msg_id> [--reason "..."]` / `!unpin <msg_id> [--reason "..."]`
+//! - `!pins [limit]` (paginated `/messages/pins`)
+//! - `!crosspost <msg_id>`
+//! - `!typing`
+//! - `!upload <filename> <text> [--spoiler] [--desc "..."]`
+//! - `!purge <count 2..100> [--reason "..."]` (safe `<14d` bulk-delete with Confirm/Cancel buttons)
+
+import std.io;
+import std.mem : Arena, kb;
+import std.time;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.string as s;
+import ...src.error : DiscordErr;
+import ...src.flags : MessageFlags, MSG_FLAG_SUPPRESS_EMBEDS, MSG_FLAG_SUPPRESS_NOTIFICATIONS;
+import ...src.patch : PatchStr;
+import ...src.rest : RestClient, HttpResponse;
+import ...src.endpoints as ep;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.components : ActionRow;
+import ...src.messages as msg_mod;
+import ...src.messages : AllowedMentions, MessageReference, CreateMessageOptions, EditMessageOptions, PinsPage, BULK_DELETE_MIN_MESSAGES, BULK_DELETE_MAX_MESSAGES;
+import ...src.multipart as mp;
+import ...src.multipart : MultipartForm, AttachmentMeta;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .ui;
+
+// === Pure Helpers (Unit-Testable) ===
+
+/// Parses a JSON array of Discord message objects and returns up to `max_count`
+/// message IDs eligible for bulk-delete (`<14` days old), skipping `exclude_id`.
+pub proc extract_purgeable_message_ids(json_array: str, now_ms: u64, exclude_id: str, max_count: usize): Vec(String) {
+    mut out: Vec(String) = Vec(String).init();
+    mut arena: Arena = Arena.create(kb(128));
+    defer arena.destroy();
+
+    let root: jv.JsonValue = jp.parse(&mut arena, json_array) catch {
+        return out;
+    };
+    if !root.is_array() {
+        return out;
+    }
+
+    mut i: usize = 0;
+    while i < root.len() and out.len() < max_count {
+        let el = root.at(i);
+        if el.is_some() {
+            let item: jv.JsonValue = el.unwrap();
+            let id_opt = item.get("id");
+            if id_opt.is_some() {
+                let sv = id_opt.unwrap().as_str();
+                if sv.is_some() {
+                    let mid: str = sv.unwrap();
+                    if !s.eq(mid, exclude_id) and msg_mod.is_bulk_delete_eligible(mid, now_ms) {
+                        out.push(String.from_str(mid));
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Joins a `Vec(String)` of IDs into a comma-separated string for `PendingConfirm.target_spec`.
+pub proc join_ids_csv(ids: &Vec(String)): String {
+    mut out: String = String.from_str("");
+    mut i: usize = 0;
+    while i < ids.&.len() {
+        if i > 0 {
+            out.push_byte(44); // ','
+        }
+        let item = ids.&.at(i);
+        out.push_str(item.as_str());
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Splits a comma-separated ID list back into a `Vec(String)`.
+pub proc split_ids_csv(csv: str): Vec(String) {
+    mut out: Vec(String) = Vec(String).init();
+    if csv.len == 0 {
+        return out;
+    }
+    mut start: usize = 0;
+    mut i: usize = 0;
+    while i <= csv.len {
+        let at_end: bool = i == csv.len;
+        mut is_comma: bool = false;
+        if !at_end {
+            is_comma = csv[i] == 44;
+        }
+        if at_end or is_comma {
+            if i > start {
+                out.push(String.from_str(csv[start..i]));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Builds a `MultipartForm` for uploading a text/code/log file with optional `SPOILER_` prefix and description.
+pub proc build_text_upload_form(filename: str, content: str, description: str, is_spoiler: bool): DiscordErr!MultipartForm {
+    mut form: MultipartForm = MultipartForm.init();
+    mut eff: String = mp.effective_filename(filename, is_spoiler);
+    defer eff.deinit();
+
+    let meta_arr: [1]AttachmentMeta = [
+        AttachmentMeta {
+            .id = 0,
+            .filename = eff.as_str(),
+            .description = description,
+    },
+    ];
+    mut caption: String = String.from_str("Uploaded via `tinocord` multipart (`");
+    caption.push_str(eff.as_str());
+    caption.push_str("`)");
+    defer caption.deinit();
+
+    mut payload_json: String = mp.build_message_with_attachments_json(caption.as_str(), meta_arr[0..1]);
+    defer payload_json.deinit();
+
+    try form.add_payload_json(payload_json.as_str());
+    let _idx = try form.add_file_str(filename, "", content, is_spoiler);
+    form.finish();
+    return form;
+}
+
+// === Helper for Sending Quick Status Embeds ===
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Command Handlers ===
+
+pub proc handle_say(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut text: String = pc.&.join_args_from(0);
+    defer text.deinit();
+    if text.len() == 0 {
+        send_err(rest, st, ch_id, "Missing Message", "Usage: `!say <text> [--allow-mentions none|users|all] [--suppress-embeds] [--silent]`");
+        return;
+    }
+
+    mut opts: CreateMessageOptions = CreateMessageOptions.text(text.as_str());
+    opts.has_allowed_mentions = true;
+    mut am_flag: String = pc.&.get_flag("allow-mentions");
+    defer am_flag.deinit();
+    if s.eq_ignore_ascii_case(am_flag.as_str(), "all") {
+        opts.allowed_mentions = AllowedMentions.all();
+    } else if s.eq_ignore_ascii_case(am_flag.as_str(), "users") {
+        opts.allowed_mentions = AllowedMentions.users_only();
+    } else {
+        opts.allowed_mentions = AllowedMentions.none();
+    }
+
+    mut flag_bits: u64 = 0;
+    if pc.&.has_flag("suppress-embeds") {
+        flag_bits = flag_bits | MSG_FLAG_SUPPRESS_EMBEDS;
+    }
+    if pc.&.has_flag("silent") {
+        flag_bits = flag_bits | MSG_FLAG_SUPPRESS_NOTIFICATIONS;
+    }
+    if flag_bits > 0 {
+        opts.flags = MessageFlags.from_raw(flag_bits);
+    }
+
+    mut sent = msg_mod.create_message(rest, ch_id, opts) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Send Failed", "Discord rejected the message (check length <= 2000 chars or channel permissions).");
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_reply(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!reply <message_id> <text>`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a numeric Snowflake message ID.");
+        return;
+    }
+    mut text: String = pc.&.join_args_from(1);
+    defer text.deinit();
+
+    mut opts: CreateMessageOptions = CreateMessageOptions.text(text.as_str());
+    opts.has_reference = true;
+    opts.reference = MessageReference.reply(target_id.as_str(), false);
+
+    mut sent = msg_mod.create_message(rest, ch_id, opts) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Reply Failed", "Could not reply to that message ID.");
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_forward(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Message ID", "Usage: `!forward <message_id> [--channel <#source_channel>]`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a numeric Snowflake message ID.");
+        return;
+    }
+
+    mut src_ch: String = String.from_str(ch_id);
+    mut ch_flag: String = pc.&.get_flag("channel");
+    if ch_flag.len() > 0 {
+        mut parsed_ch: String = pr.extract_snowflake_id(ch_flag.as_str());
+        if parsed_ch.len() > 0 {
+            src_ch.deinit();
+            src_ch = parsed_ch;
+        } else {
+            parsed_ch.deinit();
+        }
+    }
+    ch_flag.deinit();
+    defer src_ch.deinit();
+
+    mut opts: CreateMessageOptions = CreateMessageOptions.text("");
+    opts.has_reference = true;
+    opts.reference = MessageReference.forward(src_ch.as_str(), target_id.as_str(), msg.&.guild_id.as_str());
+
+    mut sent = msg_mod.create_message(rest, ch_id, opts) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Forward Failed", "Could not forward that message.");
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_edit(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!edit <bot_message_id> <new_text>`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake ID of a message sent by this bot.");
+        return;
+    }
+    mut new_text: String = pc.&.join_args_from(1);
+    defer new_text.deinit();
+
+    mut opts: EditMessageOptions = EditMessageOptions.empty();
+    opts.content = PatchStr.of(new_text.as_str());
+
+    mut edited = msg_mod.edit_message_opts(rest, ch_id, target_id.as_str(), opts) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Edit Failed", "Could not edit message (the bot can only edit its own messages).");
+        return;
+    };
+    edited.deinit();
+    send_ok(rest, st, ch_id, "Message Edited", "Updated message content via tri-state `EditMessageOptions`.");
+}
+
+pub proc handle_pin(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, unpin: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        if unpin {
+            send_err(rest, st, ch_id, "Missing Message ID", "Usage: `!unpin <message_id> [--reason \"...\"]`");
+        } else {
+            send_err(rest, st, ch_id, "Missing Message ID", "Usage: `!pin <message_id> [--reason \"...\"]`");
+        }
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake message ID.");
+        return;
+    }
+    mut reason: String = pc.&.reason_or("Pinned/unpinned via TinoGuard");
+    defer reason.deinit();
+
+    if unpin {
+        msg_mod.unpin_message(rest, ch_id, target_id.as_str(), reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Unpin Failed", "Check `PIN_MESSAGES` / `MANAGE_MESSAGES` permissions.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Message Unpinned", "Removed pin with `X-Audit-Log-Reason` header.");
+    } else {
+        msg_mod.pin_message(rest, ch_id, target_id.as_str(), reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Pin Failed", "Check `PIN_MESSAGES` / `MANAGE_MESSAGES` permissions.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Message Pinned", "Pinned message with `X-Audit-Log-Reason` header.");
+    }
+}
+
+pub proc handle_pins(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    mut limit: u32 = 10;
+    if pc.&.arg_count() > 0 {
+        mut a0: String = pc.&.arg(0);
+        let parsed: i64 = pr.parse_u64_str(a0.as_str());
+        a0.deinit();
+        if parsed >= 1 and parsed <= 50 {
+            limit = @cast(u32, parsed);
+        }
+    }
+
+    mut page: PinsPage = msg_mod.get_pinned_messages(rest, ch_id, "", limit) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Fetch Pins Failed", "Could not fetch paginated `/messages/pins` for this channel.");
+        return;
+    };
+    defer page.deinit();
+
+    mut desc: String = String.from_str("");
+    defer desc.deinit();
+    if page.items.len() == 0 {
+        desc.push_str("No pinned messages in this channel.");
+    } else {
+        mut i: usize = 0;
+        while i < page.items.len() {
+            let item = page.items.at(i);
+            if i > 0 {
+                desc.push_str("\n");
+            }
+            desc.push_str("• `");
+            desc.push_str(item.message_id.as_str());
+            desc.push_str("` — ");
+            if item.content.len() > 60 {
+                let s_txt: str = item.content.as_str();
+                desc.push_str(s_txt[0..60]);
+                desc.push_str("...");
+            } else if item.content.len() > 0 {
+                desc.push_str(item.content.as_str());
+            } else {
+                desc.push_str("*(embed/attachment)*");
+            }
+            i = i + 1;
+        }
+    }
+
+    mut e: Embed = ui.embed_info("Channel Pins (Paginated API)", desc.as_str());
+    defer e.deinit();
+    mut cnt_s: String = String.from_str("");
+    cnt_s.push_u64(@cast(u64, page.items.len()));
+    e.add_field("Returned", cnt_s.as_str(), true);
+    cnt_s.deinit();
+    if page.has_more {
+        e.add_field("Has More", "Yes", true);
+    } else {
+        e.add_field("Has More", "No", true);
+    }
+
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_crosspost(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Message ID", "Usage: `!crosspost <announcement_message_id>`");
+        return;
+    }
+    mut raw_id: String = pc.&.arg(0);
+    mut target_id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer target_id.deinit();
+    if target_id.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Message ID", "Provide a valid Snowflake message ID.");
+        return;
+    }
+
+    mut sent = msg_mod.crosspost_message(rest, ch_id, target_id.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Crosspost Failed", "Crossposting only works in Guild Announcement channels.");
+        return;
+    };
+    sent.deinit();
+    send_ok(rest, st, ch_id, "Message Published", "Crossposted announcement message to following channels.");
+}
+
+pub proc handle_typing(rest: RestClient, st: &mut BotState, msg: &MessageEvent): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    msg_mod.trigger_typing(rest, ch_id) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        io.println("[tinoguard] failed to trigger typing indicator");
+    };
+}
+
+pub proc handle_upload(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!upload <filename.txt> <content...> [--spoiler] [--desc \"...\"]`");
+        return;
+    }
+    mut fname: String = pc.&.arg(0);
+    defer fname.deinit();
+    mut content: String = pc.&.join_args_from(1);
+    defer content.deinit();
+    mut desc: String = pc.&.get_flag("desc");
+    defer desc.deinit();
+    let is_spoiler: bool = pc.&.has_flag("spoiler");
+
+    mut form: MultipartForm = build_text_upload_form(fname.as_str(), content.as_str(), desc.as_str(), is_spoiler) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Multipart Build Failed", "Invalid filename or file exceeded size guard.");
+        return;
+    };
+    defer form.deinit();
+
+    mut path: String = ep.path_channel_messages(ch_id);
+    defer path.deinit();
+    mut resp: HttpResponse = mp.send_multipart(rest, "POST", path.as_str(), &mut form, "") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Upload Failed", "Network or TLS error while uploading multipart payload.");
+        return;
+    };
+    defer resp.deinit();
+    if !resp.is_ok() {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Upload Rejected", "Discord rejected the multipart upload (check `ATTACH_FILES` permission).");
+    }
+}
+
+pub proc handle_purge_request(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 1 {
+        send_err(rest, st, ch_id, "Missing Count", "Usage: `!purge <count 2..100> [--reason \"...\"]`");
+        return;
+    }
+    mut a0: String = pc.&.arg(0);
+    let count_i64: i64 = pr.parse_u64_str(a0.as_str());
+    a0.deinit();
+    if count_i64 < @cast(i64, BULK_DELETE_MIN_MESSAGES) or count_i64 > @cast(i64, BULK_DELETE_MAX_MESSAGES) {
+        send_err(rest, st, ch_id, "Invalid Count", "Bulk-delete count must be between **2** and **100**.");
+        return;
+    }
+    let count: u32 = @cast(u32, count_i64);
+
+    mut resp: HttpResponse = msg_mod.get_channel_messages_raw(rest, ch_id, count, "", msg.&.id.as_str(), "") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Fetch Failed", "Could not fetch recent messages in this channel.");
+        return;
+    };
+    defer resp.deinit();
+    if !resp.is_ok() {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Fetch Rejected", "Discord refused to list channel messages (check `READ_MESSAGE_HISTORY`).");
+        return;
+    }
+
+    let now_u64: u64 = @cast(u64, time.unix_ms());
+    mut ids: Vec(String) = extract_purgeable_message_ids(resp.body.as_str(), now_u64, msg.&.id.as_str(), @cast(usize, count));
+    defer {
+        mut i: usize = 0;
+        while i < ids.len() {
+            mut s_item = ids.at(i);
+            s_item.deinit();
+            i = i + 1;
+        }
+        ids.deinit();
+    }
+
+    if ids.len() < BULK_DELETE_MIN_MESSAGES {
+        send_err(rest, st, ch_id, "Nothing Eligible", "Fewer than 2 messages under 14 days old were found to bulk-delete.");
+        return;
+    }
+
+    mut csv: String = join_ids_csv(&ids);
+    defer csv.deinit();
+    mut reason: String = pc.&.reason_or("Bulk delete via TinoGuard !purge");
+    defer reason.deinit();
+
+    let cid: u64 = st.&.create_confirm(
+        "purge",
+        msg.&.author_id.as_str(),
+        msg.&.guild_id.as_str(),
+        ch_id,
+        csv.as_str(),
+        reason.as_str(),
+        time.unix_ms()
+    );
+
+    mut details: String = String.from_str("Bulk-delete **");
+    details.push_u64(@cast(u64, ids.len()));
+    details.push_str("** eligible message(s) (<14 days old) in <#");
+    details.push_str(ch_id);
+    details.push_str(">?\nThis cannot be undone.");
+    defer details.deinit();
+
+    mut e: Embed = ui.build_confirm_embed(cid, "Confirm Bulk-Delete", details.as_str(), reason.as_str());
+    defer e.deinit();
+    mut row: ActionRow = ui.build_confirm_row(cid);
+    defer row.deinit();
+
+    ui.send_embed_with_row(rest, ch_id, "", &e, &row) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+    };
+}
+
+/// Executes a confirmed bulk-delete action from the button handler.
+pub proc execute_confirmed_purge(rest: RestClient, st: &mut BotState, channel_id: str, csv_ids: str, reason: str): DiscordErr!usize {
+    mut vec_ids: Vec(String) = split_ids_csv(csv_ids);
+    defer {
+        mut i: usize = 0;
+        while i < vec_ids.len() {
+            mut item = vec_ids.at(i);
+            item.deinit();
+            i = i + 1;
+        }
+        vec_ids.deinit();
+    }
+
+    let n: usize = vec_ids.len();
+    if n < BULK_DELETE_MIN_MESSAGES or n > BULK_DELETE_MAX_MESSAGES {
+        return DiscordErr.InvalidArgument;
+    }
+
+    // Build fixed stack slice of `str` views pointing into `vec_ids`
+    mut id_buf: [100]str = [""; 100];
+    mut i: usize = 0;
+    while i < n {
+        let item = vec_ids.at(i);
+        id_buf[i] = item.as_str();
+        i = i + 1;
+    }
+
+    let now_u64: u64 = @cast(u64, time.unix_ms());
+    msg_mod.bulk_delete_messages(rest, channel_id, id_buf[0..n], now_u64, reason) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return DiscordErr.HttpError;
+    };
+    return n;
+}
