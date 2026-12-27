@@ -1,0 +1,56 @@
+//! TinoGuard Milestone 5 unit tests (`tests/test_tinoguard_m5.tnc`).
+//!
+//! Tests `mod_selftest` mode normalization, report counters, local integrity
+//! check, and color-coded embed rendering.
+
+import std.string as s;
+import ..src.embed : COLOR_GREEN, COLOR_YELLOW, COLOR_RED;
+import ..examples.tinoguard.mod_selftest as m_st;
+import ..examples.tinoguard.mod_selftest : SelfTestReport;
+
+#test "tinoguard m5: selftest mode normalization"
+proc test_m5_mode_parse(): void {
+    @assert(s.eq(m_st.parse_selftest_mode(""), "quick"));
+    @assert(s.eq(m_st.parse_selftest_mode("quick"), "quick"));
+    @assert(s.eq(m_st.parse_selftest_mode("full"), "full"));
+    @assert(s.eq(m_st.parse_selftest_mode("all"), "full"));
+    @assert(s.eq(m_st.parse_selftest_mode("deep"), "full"));
+    @assert(s.eq(m_st.parse_selftest_mode("other"), "quick"));
+}
+
+#test "tinoguard m5: local integrity check and report embed colors"
+proc test_m5_report_and_embed(): void {
+    mut rep: SelfTestReport = SelfTestReport.init("full");
+    defer rep.deinit();
+
+    m_st.run_local_integrity_check(&mut rep);
+    @assert(rep.passed == 1);
+    @assert(rep.failed == 0);
+    @assert(rep.skipped == 0);
+
+    rep.record_skip("Audit Logs", "DM context");
+    @assert(rep.skipped == 1);
+
+    mut e_green = m_st.build_selftest_embed(&rep);
+    defer e_green.deinit();
+    @assert(e_green.color == COLOR_GREEN);
+    @assert(s.contains(e_green.title.as_str(), "full"));
+    @assert(s.contains(e_green.description.as_str(), "[PASS]"));
+    @assert(s.contains(e_green.description.as_str(), "[SKIP]"));
+
+    rep.record_fail("Invite Roundtrip", "Missing permission", 42);
+    @assert(rep.failed == 1);
+    @assert(rep.total_ms >= 42);
+
+    mut e_yellow = m_st.build_selftest_embed(&rep);
+    defer e_yellow.deinit();
+    @assert(e_yellow.color == COLOR_YELLOW);
+    @assert(s.contains(e_yellow.description.as_str(), "[FAIL]"));
+
+    mut rep_fail: SelfTestReport = SelfTestReport.init("quick");
+    defer rep_fail.deinit();
+    rep_fail.record_fail("Bot Identity", "401 Unauthorized", 15);
+    mut e_red = m_st.build_selftest_embed(&rep_fail);
+    defer e_red.deinit();
+    @assert(e_red.color == COLOR_RED);
+}

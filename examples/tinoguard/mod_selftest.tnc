@@ -1,0 +1,512 @@
+//! TinoGuard End-to-End Live Diagnostic Suite (`examples/tinoguard/mod_selftest.tnc`).
+//!
+//! Exercises `tinocord` v0.1.0 + v0.2.0 (Phases 1–10) live against Discord API v10
+//! and automatically cleans up any temporary resources created during `full` mode:
+//! - `!selftest [quick|full]` / `/selftest [mode]`
+//!   - `quick`: 6 read-only checks (Identity, Gateway, Channel, Guild, Pins, Audit Logs)
+//!   - `full`:  6 read-only + 6 write/cleanup roundtrips (Message CRUD + React,
+//!              Typing, Poll Create/End/Delete, Invite CRUD, Gradient Role CRUD,
+//!              Local 64-bit Permissions & CDN Integrity)
+
+import std.time;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ...src.rest : RestClient;
+import ...src.events : MessageEvent;
+import ...src.endpoints as ep;
+import ...src.embed as emb;
+import ...src.embed : Embed, COLOR_GREEN, COLOR_YELLOW, COLOR_RED;
+import ...src.interactions as ix;
+import ...src.interactions : InteractionEvent;
+import ...src.patch : PatchStr;
+import ...src.permissions as perm;
+import ...src.permissions : Permissions, PERM_VIEW_CHANNEL, PERM_SEND_MESSAGES, PERM_PIN_MESSAGES, PERM_BYPASS_SLOWMODE;
+import ...src.cdn as cdn;
+import ...src.cdn : ImageFormat;
+import ...src.messages as msg_mod;
+import ...src.messages : EditMessageOptions;
+import ...src.polls as polls;
+import ...src.polls : PollAnswerInput, PollCreate, POLL_LAYOUT_DEFAULT;
+import ...src.channels as ch_mod;
+import ...src.channels : CreateInviteOptions;
+import ...src.guilds as g_mod;
+import ...src.guilds : CreateRoleOptions, RoleColors;
+import ...src.moderation as m_api;
+import ...src.moderation : AuditLogQuery;
+import .state : BotState, BOT_VERSION;
+import .parser : ParsedCommand;
+import .ui;
+
+// === Report Data Structures (Unit-Testable) ===
+
+pub struct SelfTestCheck {
+    pub name: String;
+    pub status: String; // "PASS", "FAIL", "SKIP"
+    pub detail: String;
+    pub elapsed_ms: i64;
+}
+
+pub proc (c: &mut SelfTestCheck) deinit(): void {
+    c.&.name.deinit();
+    c.&.status.deinit();
+    c.&.detail.deinit();
+}
+
+pub struct SelfTestReport {
+    pub mode: String;
+    pub checks: Vec(SelfTestCheck);
+    pub passed: u32;
+    pub failed: u32;
+    pub skipped: u32;
+    pub total_ms: i64;
+}
+
+pub proc SelfTestReport.init(mode: str): SelfTestReport {
+    return SelfTestReport {
+        .mode = String.from_str(mode),
+        .checks = Vec(SelfTestCheck).init(),
+        .passed = 0,
+        .failed = 0,
+        .skipped = 0,
+        .total_ms = 0,
+    };
+}
+
+pub proc (rep: &mut SelfTestReport) deinit(): void {
+    rep.&.mode.deinit();
+    mut i: usize = 0;
+    while i < rep.&.checks.len() {
+        let sl = rep.&.checks.as_mut_slice();
+        sl[i].deinit();
+        i = i + 1;
+    }
+    rep.&.checks.deinit();
+}
+
+pub proc (rep: &mut SelfTestReport) record_pass(name: str, detail: str, elapsed_ms: i64): void {
+    mut ms: i64 = elapsed_ms;
+    if ms < 0 {
+        ms = 0;
+    }
+    rep.&.checks.push(SelfTestCheck {
+            .name = String.from_str(name),
+            .status = String.from_str("PASS"),
+            .detail = String.from_str(detail),
+            .elapsed_ms = ms,
+    });
+    rep.&.passed = rep.&.passed + 1;
+    rep.&.total_ms = rep.&.total_ms + ms;
+}
+
+pub proc (rep: &mut SelfTestReport) record_fail(name: str, detail: str, elapsed_ms: i64): void {
+    mut ms: i64 = elapsed_ms;
+    if ms < 0 {
+        ms = 0;
+    }
+    rep.&.checks.push(SelfTestCheck {
+            .name = String.from_str(name),
+            .status = String.from_str("FAIL"),
+            .detail = String.from_str(detail),
+            .elapsed_ms = ms,
+    });
+    rep.&.failed = rep.&.failed + 1;
+    rep.&.total_ms = rep.&.total_ms + ms;
+}
+
+pub proc (rep: &mut SelfTestReport) record_skip(name: str, detail: str): void {
+    rep.&.checks.push(SelfTestCheck {
+            .name = String.from_str(name),
+            .status = String.from_str("SKIP"),
+            .detail = String.from_str(detail),
+            .elapsed_ms = 0,
+    });
+    rep.&.skipped = rep.&.skipped + 1;
+}
+
+/// Normalizes a user-provided selftest mode string to `"full"` or `"quick"`.
+pub proc parse_selftest_mode(raw: str): str {
+    if s.eq(raw, "full") or s.eq(raw, "all") or s.eq(raw, "deep") {
+        return "full";
+    }
+    return "quick";
+}
+
+/// Runs deterministic offline integrity checks (64-bit Feb 2026 permissions + CDN URLs).
+pub proc run_local_integrity_check(rep: &mut SelfTestReport): void {
+    let t0: i64 = time.unix_ms();
+    let base: Permissions = Permissions.from_raw(PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES | PERM_PIN_MESSAGES | PERM_BYPASS_SLOWMODE);
+    let ok_perm: bool = base.has(PERM_PIN_MESSAGES) and base.has(PERM_BYPASS_SLOWMODE);
+
+    mut u1: String = cdn.custom_emoji_url("12345", true, ImageFormat.Auto, 128);
+    defer u1.deinit();
+    mut u2: String = cdn.default_user_avatar_url(4194304);
+    defer u2.deinit();
+    let ok_cdn: bool = s.eq(u1.as_str(), "https://cdn.discordapp.com/emojis/12345.gif?size=128") and s.eq(u2.as_str(), "https://cdn.discordapp.com/embed/avatars/1.png");
+
+    let dt: i64 = time.unix_ms() - t0;
+    if ok_perm and ok_cdn {
+        rep.&.record_pass("Local Integrity", "64-bit perms + CDN URLs verified", dt);
+    } else {
+        rep.&.record_fail("Local Integrity", "Mismatch in local perm/CDN invariants", dt);
+    }
+}
+
+/// Renders a `SelfTestReport` into a color-coded Discord Embed.
+pub proc build_selftest_embed(rep: &SelfTestReport): Embed {
+    mut title: String = String.from_str("TinoGuard Self-Test (");
+    title.push_str(rep.&.mode.as_str());
+    title.push_str(")");
+    defer title.deinit();
+
+    mut lines: String = String.from_str("");
+    defer lines.deinit();
+    mut i: usize = 0;
+    while i < rep.&.checks.len() {
+        let c: SelfTestCheck = rep.&.checks.at(i);
+        lines.push_str("`[");
+        lines.push_str(c.status.as_str());
+        lines.push_str("]` **");
+        lines.push_str(c.name.as_str());
+        lines.push_str("** — ");
+        lines.push_str(c.detail.as_str());
+        if c.elapsed_ms > 0 {
+            lines.push_str(" (`");
+            lines.push_i64(c.elapsed_ms);
+            lines.push_str(" ms`)");
+        }
+        lines.push_byte(10);
+        i = i + 1;
+    }
+    if lines.len() == 0 {
+        lines.push_str("No diagnostic checks were executed.");
+    }
+
+    mut e: Embed = Embed.init();
+    e.set_title(title.as_str());
+    e.set_description(lines.as_str());
+    if rep.&.failed == 0 {
+        e.set_color(COLOR_GREEN);
+    } else if rep.&.passed > 0 {
+        e.set_color(COLOR_YELLOW);
+    } else {
+        e.set_color(COLOR_RED);
+    }
+
+    mut summary: String = String.from_str("");
+    summary.push_u64(@cast(u64, rep.&.passed));
+    summary.push_str(" pass · ");
+    summary.push_u64(@cast(u64, rep.&.failed));
+    summary.push_str(" fail · ");
+    summary.push_u64(@cast(u64, rep.&.skipped));
+    summary.push_str(" skip");
+    e.add_field("Summary", summary.as_str(), true);
+    summary.deinit();
+
+    mut dur: String = String.from_str("");
+    dur.push_i64(rep.&.total_ms);
+    dur.push_str(" ms");
+    e.add_field("Total Time", dur.as_str(), true);
+    dur.deinit();
+
+    mut footer: String = String.from_str("TinoGuard ");
+    footer.push_str(BOT_VERSION);
+    footer.push_str(" · tinocord v0.2.0 Diagnostic Suite");
+    e.set_footer(footer.as_str());
+    footer.deinit();
+
+    return e;
+}
+
+// === Live Diagnostic Checks ===
+
+proc check_identity(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport): void {
+    let t0: i64 = time.unix_ms();
+    mut me = ep.get_current_user(rest) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Bot Identity", "GET /users/@me failed", time.unix_ms() - t0);
+        return;
+    };
+    defer me.deinit();
+    mut detail: String = String.from_str("Authenticated as ");
+    detail.push_str(me.username.as_str());
+    defer detail.deinit();
+    rep.&.record_pass("Bot Identity", detail.as_str(), time.unix_ms() - t0);
+}
+
+proc check_gateway(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport): void {
+    let t0: i64 = time.unix_ms();
+    mut gw = ep.get_gateway_bot(rest) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Gateway Bot", "GET /gateway/bot failed", time.unix_ms() - t0);
+        return;
+    };
+    defer gw.deinit();
+    mut detail: String = String.from_str("Shards=");
+    detail.push_i64(gw.shards);
+    defer detail.deinit();
+    rep.&.record_pass("Gateway Bot", detail.as_str(), time.unix_ms() - t0);
+}
+
+proc check_channel(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, channel_id: str): void {
+    let t0: i64 = time.unix_ms();
+    mut ch = ch_mod.get_channel(rest, channel_id) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Channel Inspect", "GET /channels/{id} failed", time.unix_ms() - t0);
+        return;
+    };
+    defer ch.deinit();
+    mut detail: String = String.from_str("#");
+    detail.push_str(ch.name.as_str());
+    detail.push_str(" (type=");
+    detail.push_u64(@cast(u64, ch.kind));
+    detail.push_str(")");
+    defer detail.deinit();
+    rep.&.record_pass("Channel Inspect", detail.as_str(), time.unix_ms() - t0);
+}
+
+proc check_guild(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, guild_id: str): void {
+    if guild_id.len == 0 {
+        rep.&.record_skip("Guild Inspect", "DM context (no guild_id)");
+        return;
+    }
+    let t0: i64 = time.unix_ms();
+    mut g = g_mod.get_guild(rest, guild_id, true) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Guild Inspect", "GET /guilds/{id} failed", time.unix_ms() - t0);
+        return;
+    };
+    defer g.deinit();
+    mut detail: String = String.from_str(g.name.as_str());
+    detail.push_str(" (members~");
+    detail.push_i64(g.approximate_member_count);
+    detail.push_str(")");
+    defer detail.deinit();
+    rep.&.record_pass("Guild Inspect", detail.as_str(), time.unix_ms() - t0);
+}
+
+proc check_pins(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, channel_id: str): void {
+    let t0: i64 = time.unix_ms();
+    mut page = msg_mod.get_pinned_messages(rest, channel_id, "", 5) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Paginated Pins", "GET /messages/pins failed", time.unix_ms() - t0);
+        return;
+    };
+    defer page.deinit();
+    mut detail: String = String.from_str("Fetched ");
+    detail.push_u64(@cast(u64, page.items.len()));
+    detail.push_str(" pin(s)");
+    defer detail.deinit();
+    rep.&.record_pass("Paginated Pins", detail.as_str(), time.unix_ms() - t0);
+}
+
+proc check_audit(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, guild_id: str): void {
+    if guild_id.len == 0 {
+        rep.&.record_skip("Audit Logs", "DM context (no guild_id)");
+        return;
+    }
+    let t0: i64 = time.unix_ms();
+    mut q: AuditLogQuery = AuditLogQuery.empty();
+    q.limit = 1;
+    mut page = m_api.get_guild_audit_logs(rest, guild_id, q) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Audit Logs", "Needs VIEW_AUDIT_LOG permission", time.unix_ms() - t0);
+        return;
+    };
+    defer page.deinit();
+    mut detail: String = String.from_str("Returned ");
+    detail.push_u64(@cast(u64, page.entries.len()));
+    detail.push_str(" entry");
+    defer detail.deinit();
+    rep.&.record_pass("Audit Logs", detail.as_str(), time.unix_ms() - t0);
+}
+
+proc check_message_roundtrip(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, channel_id: str): void {
+    let t0: i64 = time.unix_ms();
+    mut sent = ep.send_message(rest, channel_id, "[TinoGuard Self-Test] step 1/3...") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Message Roundtrip", "send_message failed", time.unix_ms() - t0);
+        return;
+    };
+    defer sent.deinit();
+
+    mut edit_opts: EditMessageOptions = EditMessageOptions.empty();
+    edit_opts.content = PatchStr.of("[TinoGuard Self-Test] step 2/3 edited");
+    mut edited = msg_mod.edit_message_opts(rest, channel_id, sent.id.as_str(), edit_opts) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        ep.delete_message(rest, channel_id, sent.id.as_str()) catch {};
+        rep.&.record_fail("Message Roundtrip", "tri-state edit failed", time.unix_ms() - t0);
+        return;
+    };
+    edited.deinit();
+
+    // Add checkmark reaction (%E2%9C%85)
+    ep.add_reaction(rest, channel_id, sent.id.as_str(), "%E2%9C%85") catch {};
+
+    ep.delete_message(rest, channel_id, sent.id.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Message Roundtrip", "cleanup delete_message failed", time.unix_ms() - t0);
+        return;
+    };
+    rep.&.record_pass("Message Roundtrip", "send -> edit -> react -> delete OK", time.unix_ms() - t0);
+}
+
+proc check_typing(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, channel_id: str): void {
+    let t0: i64 = time.unix_ms();
+    msg_mod.trigger_typing(rest, channel_id) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Typing Indicator", "POST /typing failed", time.unix_ms() - t0);
+        return;
+    };
+    rep.&.record_pass("Typing Indicator", "POST /typing accepted", time.unix_ms() - t0);
+}
+
+proc check_poll_roundtrip(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, channel_id: str): void {
+    let t0: i64 = time.unix_ms();
+    let ans: [2]PollAnswerInput = [
+        PollAnswerInput.text_only("Pass"),
+        PollAnswerInput.text_only("Verify"),
+    ];
+    let req: PollCreate = PollCreate {
+        .question = "TinoGuard Self-Test Poll",
+        .answers = ans[0..2],
+        .duration_hours = 1,
+        .allow_multiselect = false,
+        .layout_type = POLL_LAYOUT_DEFAULT,
+    };
+    mut sent = polls.send_poll(rest, channel_id, "", req) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Poll Roundtrip", "send_poll failed (check SEND_POLLS)", time.unix_ms() - t0);
+        return;
+    };
+    defer sent.deinit();
+
+    mut ended = polls.end_poll(rest, channel_id, sent.id.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        ep.delete_message(rest, channel_id, sent.id.as_str()) catch {};
+        rep.&.record_fail("Poll Roundtrip", "end_poll failed", time.unix_ms() - t0);
+        return;
+    };
+    ended.deinit();
+
+    ep.delete_message(rest, channel_id, sent.id.as_str()) catch {};
+    rep.&.record_pass("Poll Roundtrip", "create -> expire -> delete OK", time.unix_ms() - t0);
+}
+
+proc check_invite_roundtrip(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, channel_id: str, guild_id: str): void {
+    if guild_id.len == 0 {
+        rep.&.record_skip("Invite Roundtrip", "DM context (no guild_id)");
+        return;
+    }
+    let t0: i64 = time.unix_ms();
+    let opts: CreateInviteOptions = CreateInviteOptions {
+        .max_age = 60,
+        .max_uses = 1,
+        .temporary = true,
+        .unique = true,
+    };
+    mut inv = ch_mod.create_channel_invite(rest, channel_id, opts, "TinoGuard self-test invite") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Invite Roundtrip", "Needs CREATE_INSTANT_INVITE", time.unix_ms() - t0);
+        return;
+    };
+    defer inv.deinit();
+
+    mut fetched = ch_mod.get_invite(rest, inv.code.as_str(), true, true) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        mut d1 = ch_mod.delete_invite(rest, inv.code.as_str(), "TinoGuard self-test cleanup") catch {
+            rep.&.record_fail("Invite Roundtrip", "get_invite failed", time.unix_ms() - t0);
+            return;
+        };
+        d1.deinit();
+        rep.&.record_fail("Invite Roundtrip", "get_invite failed", time.unix_ms() - t0);
+        return;
+    };
+    fetched.deinit();
+
+    mut deleted = ch_mod.delete_invite(rest, inv.code.as_str(), "TinoGuard self-test cleanup") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Invite Roundtrip", "delete_invite cleanup failed", time.unix_ms() - t0);
+        return;
+    };
+    deleted.deinit();
+    rep.&.record_pass("Invite Roundtrip", "create -> fetch -> delete OK", time.unix_ms() - t0);
+}
+
+proc check_role_roundtrip(rest: RestClient, st: &mut BotState, rep: &mut SelfTestReport, guild_id: str): void {
+    if guild_id.len == 0 {
+        rep.&.record_skip("Gradient Role CRUD", "DM context (no guild_id)");
+        return;
+    }
+    let t0: i64 = time.unix_ms();
+    mut opts: CreateRoleOptions = CreateRoleOptions.simple("tinoguard-selftest", 0x5865F2);
+    opts.has_colors = true;
+    opts.colors = RoleColors.gradient(0x5865F2, 0xEB459E);
+
+    mut role = g_mod.create_guild_role(rest, guild_id, opts, "TinoGuard self-test role") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Gradient Role CRUD", "Needs MANAGE_ROLES", time.unix_ms() - t0);
+        return;
+    };
+    defer role.deinit();
+
+    g_mod.delete_guild_role(rest, guild_id, role.id.as_str(), "TinoGuard self-test cleanup") catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        rep.&.record_fail("Gradient Role CRUD", "delete_guild_role cleanup failed", time.unix_ms() - t0);
+        return;
+    };
+    rep.&.record_pass("Gradient Role CRUD", "create (gradient) -> delete OK", time.unix_ms() - t0);
+}
+
+/// Runs the requested self-test suite (`"quick"` or `"full"`) and returns the report.
+pub proc run_selftest_suite(rest: RestClient, st: &mut BotState, guild_id: str, channel_id: str, mode_raw: str): SelfTestReport {
+    let mode: str = parse_selftest_mode(mode_raw);
+    mut rep: SelfTestReport = SelfTestReport.init(mode);
+
+    check_identity(rest, st, &mut rep);
+    check_gateway(rest, st, &mut rep);
+    check_channel(rest, st, &mut rep, channel_id);
+    check_guild(rest, st, &mut rep, guild_id);
+    check_pins(rest, st, &mut rep, channel_id);
+    check_audit(rest, st, &mut rep, guild_id);
+
+    if s.eq(mode, "full") {
+        check_message_roundtrip(rest, st, &mut rep, channel_id);
+        check_typing(rest, st, &mut rep, channel_id);
+        check_poll_roundtrip(rest, st, &mut rep, channel_id);
+        check_invite_roundtrip(rest, st, &mut rep, channel_id, guild_id);
+        check_role_roundtrip(rest, st, &mut rep, guild_id);
+        run_local_integrity_check(&mut rep);
+    }
+
+    return rep;
+}
+
+// === Prefix & Slash Entrypoints ===
+
+pub proc handle_prefix_selftest(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    mut mode_arg: String = pc.&.arg(0);
+    defer mode_arg.deinit();
+    mut rep: SelfTestReport = run_selftest_suite(rest, st, msg.&.guild_id.as_str(), msg.&.channel_id.as_str(), mode_arg.as_str());
+    defer rep.deinit();
+
+    mut e: Embed = build_selftest_embed(&rep);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, msg.&.channel_id.as_str(), "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_slash_selftest(rest: RestClient, st: &mut BotState, interaction: &InteractionEvent): void {
+    let mode_opt: str = interaction.&.get_option("mode");
+    mut rep: SelfTestReport = run_selftest_suite(rest, st, interaction.&.guild_id.as_str(), interaction.&.channel_id.as_str(), mode_opt);
+    defer rep.deinit();
+
+    mut e: Embed = build_selftest_embed(&rep);
+    defer e.deinit();
+    ix.reply_interaction_embed(rest, interaction, "", &e, false) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+    };
+}

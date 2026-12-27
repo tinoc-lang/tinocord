@@ -48,6 +48,7 @@ import .mod_threads as m_th;
 import .mod_guilds as m_g;
 import .mod_moderation as m_mod;
 import .mod_expressions as m_expr;
+import .mod_selftest as m_st;
 import ...src.guilds as g_mod;
 import ...src.guilds : GuildInfo, BulkBanResult;
 import ...src.channels as ch_mod;
@@ -489,6 +490,8 @@ proc on_message(rest: RestClient, msg: &MessageEvent): void {
         m_expr.handle_sticker_del(rest, &mut G_STATE_PTR.*, msg, &pc);
     } else if s.eq(cmd, "cdn") {
         m_expr.handle_cdn(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "selftest") {
+        m_st.handle_prefix_selftest(rest, &mut G_STATE_PTR.*, msg, &pc);
     }
 }
 
@@ -799,6 +802,11 @@ proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
         return;
     }
 
+    if s.eq(name, "selftest") {
+        m_st.handle_slash_selftest(rest, &mut G_STATE_PTR.*, interaction);
+        return;
+    }
+
     ix.reply_interaction(rest, interaction, "Unknown slash command.", true) catch {};
 }
 
@@ -865,7 +873,16 @@ proc register_m1_commands(rest: RestClient, app_id: str, guild_id: str): void {
     };
     r7.deinit();
 
-    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll, /chinfo, /serverinfo");
+    mut st_cmd: SlashCommand = SlashCommand.init("selftest", "Run TinoGuard end-to-end Discord API v10 diagnostics");
+    defer st_cmd.deinit();
+    st_cmd.add_option(OPT_STRING, "mode", "quick (read-only) or full (write + cleanup)", false);
+    mut r8 = cmds.register_guild_command(rest, app_id, guild_id, &st_cmd) catch {
+        io.println("[tinoguard] warning: could not register /selftest");
+        return;
+    };
+    r8.deinit();
+
+    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll, /chinfo, /serverinfo, /selftest");
 }
 
 pub proc main(): i32 {
