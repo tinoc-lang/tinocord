@@ -1,0 +1,173 @@
+//! TinoGuard Milestone 4 unit tests (`tests/test_tinoguard_m4.tnc`).
+//!
+//! Tests pure helpers in `mod_guilds`, `mod_moderation`, and `mod_expressions`:
+//! - Hex color parser (`#RRGGBB`, `0xRRGGBB`, `RRGGBB`, invalid inputs)
+//! - Ban/bulk-ban confirmation spec encoding & decoding
+//! - Guild & member embed builders
+//! - Audit log / AutoMod / Scheduled Event labels & embeds
+//! - Emoji, sticker & CDN URL builders
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.guilds : GuildInfo, GuildMemberInfo;
+import ..src.flags : GuildMemberFlags;
+import ..src.moderation : AuditLogPage, AuditLogEntry, AutoModRuleInfo, ScheduledEventInfo, AUDIT_MEMBER_BAN_ADD, AUDIT_AUTO_MODERATION_RULE_CREATE, SCHEDULED_EVENT_ENTITY_EXTERNAL, SCHEDULED_EVENT_STATUS_SCHEDULED;
+import ..src.expressions : EmojiInfo, StickerInfo, STICKER_FORMAT_PNG, STICKER_FORMAT_LOTTIE;
+import ..examples.tinoguard.mod_guilds as m_g;
+import ..examples.tinoguard.mod_moderation as m_mod;
+import ..examples.tinoguard.mod_expressions as m_expr;
+import std.collections.vec : Vec;
+
+#test "tinoguard m4: hex color parser and ban spec codec"
+proc test_m4_guilds_helpers(): void {
+    @assert(m_g.parse_hex_color("#5865F2") == 0x5865F2);
+    @assert(m_g.parse_hex_color("0xEB459E") == 0xEB459E);
+    @assert(m_g.parse_hex_color("00ff00") == 0x00FF00);
+    @assert(m_g.parse_hex_color("#ZZZZZZ") == -1);
+    @assert(m_g.parse_hex_color("#123") == -1);
+
+    mut spec: String = m_g.encode_ban_spec(86400, "111,222,333");
+    defer spec.deinit();
+    @assert(m_g.decode_ban_delete_secs(spec.as_str()) == 86400);
+    @assert(s.eq(m_g.decode_ban_targets_csv(spec.as_str()), "111,222,333"));
+
+    mut g: GuildInfo = GuildInfo {
+        .id = String.from_str("999000111"),
+        .name = String.from_str("TinoTest Guild"),
+        .owner_id = String.from_str("123456"),
+        .description = String.from_str("Test server"),
+        .preferred_locale = String.from_str("en-US"),
+        .premium_tier = 2,
+        .approximate_member_count = 42,
+    };
+    defer g.deinit();
+    mut ge = m_g.build_guild_info_embed(&g);
+    defer ge.deinit();
+    @assert(s.eq(ge.title.as_str(), "TinoTest Guild"));
+
+    mut mem: GuildMemberInfo = GuildMemberInfo {
+        .user_id = String.from_str("777888"),
+        .username = String.from_str("tester"),
+        .nick = String.from_str("Chief Tester"),
+        .communication_disabled_until = String.from_str(""),
+        .joined_at = String.from_str("2026-01-01T00:00:00Z"),
+        .deaf = false,
+        .mute = false,
+        .pending = false,
+        .flags = GuildMemberFlags.from_raw(0),
+    };
+    defer mem.deinit();
+    mut me = m_g.build_member_info_embed(&mem);
+    defer me.deinit();
+    @assert(s.contains(me.title.as_str(), "tester"));
+}
+
+#test "tinoguard m4: moderation labels and embed builders"
+proc test_m4_moderation_helpers(): void {
+    @assert(s.eq(m_mod.audit_action_label(AUDIT_MEMBER_BAN_ADD), "MEMBER_BAN_ADD"));
+    @assert(s.eq(m_mod.audit_action_label(AUDIT_AUTO_MODERATION_RULE_CREATE), "AUTOMOD_RULE_CREATE"));
+    @assert(s.eq(m_mod.automod_trigger_label(1), "Keyword"));
+    @assert(s.eq(m_mod.automod_trigger_label(5), "Mention Spam"));
+    @assert(s.eq(m_mod.event_entity_label(@cast(i64, SCHEDULED_EVENT_ENTITY_EXTERNAL)), "External"));
+    @assert(s.eq(m_mod.event_status_label(@cast(i64, SCHEDULED_EVENT_STATUS_SCHEDULED)), "Scheduled"));
+
+    mut entries: Vec(AuditLogEntry) = Vec(AuditLogEntry).init();
+    entries.push(AuditLogEntry {
+            .id = String.from_str("555"),
+            .target_id = String.from_str("222"),
+            .user_id = String.from_str("111"),
+            .action_type = AUDIT_MEMBER_BAN_ADD,
+            .reason = String.from_str("spam"),
+            .change_count = 1,
+    });
+    mut page: AuditLogPage = AuditLogPage { .entries = entries };
+    defer page.deinit();
+    mut ae = m_mod.build_audit_log_embed(&page);
+    defer ae.deinit();
+    @assert(s.contains(ae.description.as_str(), "MEMBER_BAN_ADD"));
+    @assert(s.contains(ae.description.as_str(), "spam"));
+
+    mut rule: AutoModRuleInfo = AutoModRuleInfo {
+        .id = String.from_str("701"),
+        .guild_id = String.from_str("999"),
+        .name = String.from_str("No Bad Words"),
+        .creator_id = String.from_str("111"),
+        .event_type = 1,
+        .trigger_type = 1,
+        .enabled = true,
+        .action_count = 2,
+    };
+    defer rule.deinit();
+    mut re = m_mod.build_automod_rule_embed(&rule, "AutoMod Rule Created");
+    defer re.deinit();
+    @assert(s.eq(re.description.as_str(), "No Bad Words"));
+
+    mut ev: ScheduledEventInfo = ScheduledEventInfo {
+        .id = String.from_str("801"),
+        .guild_id = String.from_str("999"),
+        .channel_id = String.from_str(""),
+        .name = String.from_str("Launch Party"),
+        .description = String.from_str("v0.2.0 release"),
+        .scheduled_start_time = String.from_str("2026-12-30T18:00:00Z"),
+        .scheduled_end_time = String.from_str("2026-12-30T20:00:00Z"),
+        .entity_type = @cast(i64, SCHEDULED_EVENT_ENTITY_EXTERNAL),
+        .status = @cast(i64, SCHEDULED_EVENT_STATUS_SCHEDULED),
+        .location = String.from_str("Town Hall"),
+        .user_count = 15,
+    };
+    defer ev.deinit();
+    mut eve = m_mod.build_scheduled_event_embed(&ev, "Scheduled Event Created");
+    defer eve.deinit();
+    @assert(s.eq(eve.title.as_str(), "Scheduled Event Created"));
+}
+
+#test "tinoguard m4: expressions and CDN URL builders"
+proc test_m4_expressions_helpers(): void {
+    @assert(s.eq(m_expr.sticker_format_label(@cast(i64, STICKER_FORMAT_PNG)), "PNG"));
+    @assert(s.eq(m_expr.sticker_format_label(@cast(i64, STICKER_FORMAT_LOTTIE)), "Lottie JSON"));
+
+    mut u_emoji: String = m_expr.build_cdn_url_for_kind("emoji", "12345", "", 128);
+    defer u_emoji.deinit();
+    @assert(s.eq(u_emoji.as_str(), "https://cdn.discordapp.com/emojis/12345.png?size=128"));
+
+    mut u_avatar: String = m_expr.build_cdn_url_for_kind("avatar", "100", "a_beef", 256);
+    defer u_avatar.deinit();
+    @assert(s.eq(u_avatar.as_str(), "https://cdn.discordapp.com/avatars/100/a_beef.gif?size=256"));
+
+    mut u_def: String = m_expr.build_cdn_url_for_kind("default-avatar", "4194304", "", 128);
+    defer u_def.deinit();
+    @assert(s.eq(u_def.as_str(), "https://cdn.discordapp.com/embed/avatars/1.png"));
+
+    mut u_bad: String = m_expr.build_cdn_url_for_kind("unknown", "123", "", 128);
+    defer u_bad.deinit();
+    @assert(u_bad.len() == 0);
+
+    mut em: EmojiInfo = EmojiInfo {
+        .id = String.from_str("444"),
+        .name = String.from_str("tino_ok"),
+        .animated = false,
+        .available = true,
+        .managed = false,
+        .require_colons = true,
+        .role_count = 0,
+    };
+    defer em.deinit();
+    mut eme = m_expr.build_emoji_info_embed(&em, "Guild Emoji Created");
+    defer eme.deinit();
+    @assert(s.eq(eme.title.as_str(), "Guild Emoji Created"));
+
+    mut st: StickerInfo = StickerInfo {
+        .id = String.from_str("555"),
+        .guild_id = String.from_str("999"),
+        .name = String.from_str("tino_wave"),
+        .description = String.from_str("Friendly wave"),
+        .tags = String.from_str("wave"),
+        .sticker_type = 2,
+        .format_type = @cast(i64, STICKER_FORMAT_PNG),
+        .available = true,
+    };
+    defer st.deinit();
+    mut ste = m_expr.build_sticker_info_embed(&st, "Guild Sticker Created");
+    defer ste.deinit();
+    @assert(s.eq(ste.description.as_str(), "Friendly wave"));
+}

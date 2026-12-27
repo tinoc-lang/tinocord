@@ -1,0 +1,553 @@
+//! TinoGuard Moderation Module (`examples/tinoguard/mod_moderation.tnc`).
+//!
+//! Exercises `tinocord` v0.2.0 Phase 10A (`src/moderation.tnc`):
+//! - `!audit [--limit N] [--action TYPE] [--user @user]`   — Fetch guild Audit Logs
+//! - `!automod-add <name> --keywords "w1,w2" [--msg "..."] [--alert ch] [--timeout N]`
+//! - `!automod-toggle <rule_id> <on|off>`                  — Tri-state AutoMod enable/disable
+//! - `!automod-del <rule_id>`                              — Delete AutoMod rule
+//! - `!event-create <name> --start <iso> [--end <iso>] [--location "..."] [--voice ch] [--stage ch]`
+//! - `!event-edit <event_id> [--name "..."] [--desc "..."] [--status 1-4] [--location "..."]`
+//! - `!event-del <event_id>`                               — Delete Guild Scheduled Event
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ...src.rest : RestClient;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.patch : PatchStr, PatchBool, PatchU64;
+import ...src.moderation as m_api;
+import ...src.moderation : AuditLogQuery, AuditLogPage, AuditLogEntry, AutoModAction, AutoModTriggerMetadata, CreateAutoModRuleOptions, ModifyAutoModRuleOptions, AutoModRuleInfo, CreateScheduledEventOptions, ModifyScheduledEventOptions, ScheduledEventInfo, AUTOMOD_EVENT_MESSAGE_SEND, AUTOMOD_TRIGGER_KEYWORD, AUDIT_GUILD_UPDATE, AUDIT_CHANNEL_CREATE, AUDIT_CHANNEL_UPDATE, AUDIT_CHANNEL_DELETE, AUDIT_MEMBER_KICK, AUDIT_MEMBER_BAN_ADD, AUDIT_MEMBER_BAN_REMOVE, AUDIT_MEMBER_UPDATE, AUDIT_MEMBER_ROLE_UPDATE, AUDIT_ROLE_CREATE, AUDIT_ROLE_DELETE, AUDIT_MESSAGE_DELETE, AUDIT_MESSAGE_BULK_DELETE, AUDIT_THREAD_CREATE, AUDIT_AUTO_MODERATION_RULE_CREATE, AUDIT_GUILD_SCHEDULED_EVENT_CREATE, SCHEDULED_EVENT_ENTITY_STAGE, SCHEDULED_EVENT_ENTITY_VOICE, SCHEDULED_EVENT_ENTITY_EXTERNAL, SCHEDULED_EVENT_STATUS_SCHEDULED, SCHEDULED_EVENT_STATUS_ACTIVE, SCHEDULED_EVENT_STATUS_COMPLETED, SCHEDULED_EVENT_STATUS_CANCELED;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .ui;
+
+// === Pure Helpers (Unit-Testable) ===
+
+pub proc audit_action_label(action_type: i64): str {
+    if action_type == AUDIT_GUILD_UPDATE {
+        return "GUILD_UPDATE";
+    }
+    if action_type == AUDIT_CHANNEL_CREATE {
+        return "CHANNEL_CREATE";
+    }
+    if action_type == AUDIT_CHANNEL_UPDATE {
+        return "CHANNEL_UPDATE";
+    }
+    if action_type == AUDIT_CHANNEL_DELETE {
+        return "CHANNEL_DELETE";
+    }
+    if action_type == AUDIT_MEMBER_KICK {
+        return "MEMBER_KICK";
+    }
+    if action_type == AUDIT_MEMBER_BAN_ADD {
+        return "MEMBER_BAN_ADD";
+    }
+    if action_type == AUDIT_MEMBER_BAN_REMOVE {
+        return "MEMBER_BAN_REMOVE";
+    }
+    if action_type == AUDIT_MEMBER_UPDATE {
+        return "MEMBER_UPDATE";
+    }
+    if action_type == AUDIT_MEMBER_ROLE_UPDATE {
+        return "MEMBER_ROLE_UPDATE";
+    }
+    if action_type == AUDIT_ROLE_CREATE {
+        return "ROLE_CREATE";
+    }
+    if action_type == AUDIT_ROLE_DELETE {
+        return "ROLE_DELETE";
+    }
+    if action_type == AUDIT_MESSAGE_DELETE {
+        return "MESSAGE_DELETE";
+    }
+    if action_type == AUDIT_MESSAGE_BULK_DELETE {
+        return "MESSAGE_BULK_DELETE";
+    }
+    if action_type == AUDIT_THREAD_CREATE {
+        return "THREAD_CREATE";
+    }
+    if action_type == AUDIT_AUTO_MODERATION_RULE_CREATE {
+        return "AUTOMOD_RULE_CREATE";
+    }
+    if action_type == AUDIT_GUILD_SCHEDULED_EVENT_CREATE {
+        return "SCHEDULED_EVENT_CREATE";
+    }
+    return "ACTION";
+}
+
+pub proc automod_trigger_label(trigger_type: i64): str {
+    if trigger_type == 1 {
+        return "Keyword";
+    }
+    if trigger_type == 3 {
+        return "Spam";
+    }
+    if trigger_type == 4 {
+        return "Keyword Preset";
+    }
+    if trigger_type == 5 {
+        return "Mention Spam";
+    }
+    if trigger_type == 6 {
+        return "Member Profile";
+    }
+    return "Unknown";
+}
+
+pub proc event_entity_label(entity_type: i64): str {
+    if entity_type == @cast(i64, SCHEDULED_EVENT_ENTITY_STAGE) {
+        return "Stage";
+    }
+    if entity_type == @cast(i64, SCHEDULED_EVENT_ENTITY_VOICE) {
+        return "Voice";
+    }
+    if entity_type == @cast(i64, SCHEDULED_EVENT_ENTITY_EXTERNAL) {
+        return "External";
+    }
+    return "Unknown";
+}
+
+pub proc event_status_label(status: i64): str {
+    if status == @cast(i64, SCHEDULED_EVENT_STATUS_SCHEDULED) {
+        return "Scheduled";
+    }
+    if status == @cast(i64, SCHEDULED_EVENT_STATUS_ACTIVE) {
+        return "Active";
+    }
+    if status == @cast(i64, SCHEDULED_EVENT_STATUS_COMPLETED) {
+        return "Completed";
+    }
+    if status == @cast(i64, SCHEDULED_EVENT_STATUS_CANCELED) {
+        return "Canceled";
+    }
+    return "Unknown";
+}
+
+pub proc build_audit_log_embed(page: &AuditLogPage): Embed {
+    mut body: String = String.from_str("");
+    defer body.deinit();
+
+    if page.&.entries.len() == 0 {
+        body.push_str("No audit log entries matched your filter.");
+    } else {
+        mut shown: usize = 0;
+        while shown < page.&.entries.len() and shown < 10 {
+            let entry: AuditLogEntry = page.&.entries.at(shown);
+            body.push_str("`#");
+            body.push_str(entry.id.as_str());
+            body.push_str("` **");
+            body.push_str(audit_action_label(entry.action_type));
+            body.push_str("** (");
+            body.push_i64(entry.action_type);
+            body.push_str(") by <@");
+            body.push_str(entry.user_id.as_str());
+            body.push_str(">");
+            if entry.reason.len() > 0 {
+                body.push_str(" — ");
+                body.push_str(entry.reason.as_str());
+            }
+            body.push_byte(10);
+            shown = shown + 1;
+        }
+    }
+
+    mut e: Embed = ui.embed_mod("Guild Audit Logs", body.as_str());
+    mut cnt: String = String.from_str("");
+    cnt.push_u64(@cast(u64, page.&.entries.len()));
+    e.add_field("Entries Returned", cnt.as_str(), true);
+    cnt.deinit();
+    return e;
+}
+
+pub proc build_automod_rule_embed(r: &AutoModRuleInfo, heading: str): Embed {
+    mut e: Embed = ui.embed_mod(heading, r.&.name.as_str());
+    e.add_field("Rule ID", r.&.id.as_str(), true);
+    e.add_field("Trigger", automod_trigger_label(r.&.trigger_type), true);
+    if r.&.enabled {
+        e.add_field("Enabled", "Yes", true);
+    } else {
+        e.add_field("Enabled", "No", true);
+    }
+    mut acts: String = String.from_str("");
+    acts.push_u64(@cast(u64, r.&.action_count));
+    e.add_field("Actions", acts.as_str(), true);
+    acts.deinit();
+    return e;
+}
+
+pub proc build_scheduled_event_embed(ev: &ScheduledEventInfo, heading: str): Embed {
+    mut desc: str = ev.&.description.as_str();
+    if desc.len == 0 {
+        desc = "Guild Scheduled Event";
+    }
+    mut e: Embed = ui.embed_info(heading, desc);
+    e.add_field("Name", ev.&.name.as_str(), true);
+    e.add_field("Event ID", ev.&.id.as_str(), true);
+    e.add_field("Type", event_entity_label(ev.&.entity_type), true);
+    e.add_field("Status", event_status_label(ev.&.status), true);
+    e.add_field("Start", ev.&.scheduled_start_time.as_str(), true);
+    if ev.&.location.len() > 0 {
+        e.add_field("Location", ev.&.location.as_str(), true);
+    } else if ev.&.channel_id.len() > 0 {
+        e.add_field("Channel ID", ev.&.channel_id.as_str(), true);
+    }
+    return e;
+}
+
+// === Internal Helpers ===
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Prefix Command Handlers ===
+
+pub proc handle_audit(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 {
+        send_err(rest, st, ch_id, "Guild Only", "`!audit` must be used inside a server.");
+        return;
+    }
+
+    mut q: AuditLogQuery = AuditLogQuery.empty();
+    q.limit = 10;
+
+    mut lim_s: String = pc.&.get_flag("limit");
+    defer lim_s.deinit();
+    if lim_s.len() > 0 {
+        let lv: i64 = pr.parse_u64_str(lim_s.as_str());
+        if lv > 0 and lv <= 100 {
+            q.limit = @cast(u32, lv);
+        }
+    }
+
+    mut act_s: String = pc.&.get_flag("action");
+    defer act_s.deinit();
+    if act_s.len() > 0 {
+        let av: i64 = pr.parse_u64_str(act_s.as_str());
+        if av >= 0 {
+            q.action_type = av;
+        }
+    }
+
+    mut usr_raw: String = pc.&.get_flag("user");
+    defer usr_raw.deinit();
+    mut usr_id: String = pr.extract_snowflake_id(usr_raw.as_str());
+    defer usr_id.deinit();
+    if usr_id.len() > 0 {
+        q.user_id = usr_id.as_str();
+    }
+
+    mut page: AuditLogPage = m_api.get_guild_audit_logs(rest, gid, q) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Audit Log Fetch Failed", "Check `VIEW_AUDIT_LOG` permission.");
+        return;
+    };
+    defer page.deinit();
+
+    mut e: Embed = build_audit_log_embed(&page);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_automod_add(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Rule Name", "Usage: `!automod-add <name> --keywords \"bad1,bad2\" [--msg \"Blocked\"] [--alert <ch_id>] [--timeout N]`.");
+        return;
+    }
+
+    mut name: String = pc.&.join_args_from(0);
+    defer name.deinit();
+
+    mut kw_raw: String = pc.&.get_flag("keywords");
+    defer kw_raw.deinit();
+    if kw_raw.len() == 0 {
+        send_err(rest, st, ch_id, "Missing Keywords", "Pass `--keywords \"word1,word2\"` to configure the AutoMod keyword filter.");
+        return;
+    }
+
+    mut kws: Vec(str) = Vec(str).init();
+    defer kws.deinit();
+    let kstr: str = kw_raw.as_str();
+    mut start: usize = 0;
+    mut i: usize = 0;
+    while i <= kstr.len {
+        if i == kstr.len or kstr[i] == 44 {
+            let piece: str = s.trim(kstr[start..i]);
+            if piece.len > 0 {
+                kws.push(piece);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    mut custom_msg: String = pc.&.get_flag("msg");
+    defer custom_msg.deinit();
+    mut alert_raw: String = pc.&.get_flag("alert");
+    defer alert_raw.deinit();
+    mut alert_ch: String = pr.extract_snowflake_id(alert_raw.as_str());
+    defer alert_ch.deinit();
+    mut to_raw: String = pc.&.get_flag("timeout");
+    defer to_raw.deinit();
+
+    mut acts: Vec(AutoModAction) = Vec(AutoModAction).init();
+    defer acts.deinit();
+    acts.push(AutoModAction.block(custom_msg.as_str()));
+    if alert_ch.len() > 0 {
+        acts.push(AutoModAction.alert(alert_ch.as_str()));
+    }
+    if to_raw.len() > 0 {
+        let tv: i64 = pr.parse_u64_str(to_raw.as_str());
+        if tv > 0 {
+            acts.push(AutoModAction.timeout(@cast(u32, tv)));
+        }
+    }
+
+    mut opts: CreateAutoModRuleOptions = CreateAutoModRuleOptions.new(name.as_str(), AUTOMOD_EVENT_MESSAGE_SEND, AUTOMOD_TRIGGER_KEYWORD, acts.as_slice());
+    opts.trigger_metadata.keyword_filter = kws.as_slice();
+
+    mut reason: String = pc.&.reason_or("AutoMod rule created via TinoGuard");
+    defer reason.deinit();
+
+    mut created: AutoModRuleInfo = m_api.create_automod_rule(rest, gid, opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "AutoMod Create Failed", "Check `MANAGE_GUILD` permission and rule limits.");
+        return;
+    };
+    defer created.deinit();
+
+    mut e: Embed = build_automod_rule_embed(&created, "AutoMod Rule Created");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_automod_toggle(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!automod-toggle <rule_id> <on|off>`.");
+        return;
+    }
+    mut rid: String = pc.&.arg(0);
+    defer rid.deinit();
+    mut mode: String = pc.&.arg(1);
+    defer mode.deinit();
+
+    mut en: bool = false;
+    if s.eq(mode.as_str(), "on") or s.eq(mode.as_str(), "true") or s.eq(mode.as_str(), "1") {
+        en = true;
+    } else if s.eq(mode.as_str(), "off") or s.eq(mode.as_str(), "false") or s.eq(mode.as_str(), "0") {
+        en = false;
+    } else {
+        send_err(rest, st, ch_id, "Invalid Mode", "Specify `on` or `off`.");
+        return;
+    }
+
+    mut opts: ModifyAutoModRuleOptions = ModifyAutoModRuleOptions.empty();
+    opts.enabled = PatchBool.of(en);
+
+    mut reason: String = pc.&.reason_or("AutoMod rule toggled via TinoGuard");
+    defer reason.deinit();
+
+    mut updated: AutoModRuleInfo = m_api.modify_automod_rule(rest, gid, rid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "AutoMod Update Failed", "Check `MANAGE_GUILD` permission and rule ID.");
+        return;
+    };
+    defer updated.deinit();
+
+    mut e: Embed = build_automod_rule_embed(&updated, "AutoMod Rule Updated");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_automod_del(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Rule ID", "Usage: `!automod-del <rule_id> [--reason \"...\"]`.");
+        return;
+    }
+    mut rid: String = pc.&.arg(0);
+    defer rid.deinit();
+    mut reason: String = pc.&.reason_or("AutoMod rule deleted via TinoGuard");
+    defer reason.deinit();
+
+    m_api.delete_automod_rule(rest, gid, rid.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "AutoMod Delete Failed", "Check `MANAGE_GUILD` permission and rule ID.");
+        return;
+    };
+    send_ok(rest, st, ch_id, "AutoMod Rule Deleted", "The AutoMod rule has been deleted.");
+}
+
+pub proc handle_event_create(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Event Name", "Usage: `!event-create <name> --start <iso> [--end <iso> --location \"loc\" | --voice <ch_id> | --stage <ch_id>]`.");
+        return;
+    }
+
+    mut name: String = pc.&.join_args_from(0);
+    defer name.deinit();
+    mut start_iso: String = pc.&.get_flag("start");
+    defer start_iso.deinit();
+    if start_iso.len() == 0 {
+        send_err(rest, st, ch_id, "Missing Start Time", "Pass `--start 2026-12-30T18:00:00Z`.");
+        return;
+    }
+
+    mut end_iso: String = pc.&.get_flag("end");
+    defer end_iso.deinit();
+    mut loc: String = pc.&.get_flag("location");
+    defer loc.deinit();
+    mut voice_raw: String = pc.&.get_flag("voice");
+    defer voice_raw.deinit();
+    mut voice_ch: String = pr.extract_snowflake_id(voice_raw.as_str());
+    defer voice_ch.deinit();
+    mut stage_raw: String = pc.&.get_flag("stage");
+    defer stage_raw.deinit();
+    mut stage_ch: String = pr.extract_snowflake_id(stage_raw.as_str());
+    defer stage_ch.deinit();
+    mut desc: String = pc.&.get_flag("desc");
+    defer desc.deinit();
+
+    mut opts: CreateScheduledEventOptions = CreateScheduledEventOptions.external(name.as_str(), loc.as_str(), start_iso.as_str(), end_iso.as_str());
+    if stage_ch.len() > 0 {
+        opts = CreateScheduledEventOptions.stage(name.as_str(), stage_ch.as_str(), start_iso.as_str());
+    } else if voice_ch.len() > 0 {
+        opts = CreateScheduledEventOptions.voice(name.as_str(), voice_ch.as_str(), start_iso.as_str());
+    } else if loc.len() == 0 or end_iso.len() == 0 {
+        send_err(rest, st, ch_id, "Missing Event Target", "For external events provide `--location` and `--end`, or specify `--voice <ch_id>` / `--stage <ch_id>`.");
+        return;
+    }
+    opts.description = desc.as_str();
+
+    mut reason: String = pc.&.reason_or("Scheduled event created via TinoGuard");
+    defer reason.deinit();
+
+    mut created: ScheduledEventInfo = m_api.create_scheduled_event(rest, gid, opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Event Creation Failed", "Check `MANAGE_EVENTS` permission and timestamps.");
+        return;
+    };
+    defer created.deinit();
+
+    mut e: Embed = build_scheduled_event_embed(&created, "Scheduled Event Created");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_event_edit(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Event ID", "Usage: `!event-edit <event_id> [--name \"...\"] [--desc \"...\"] [--status 1-4] [--location \"...\"]`.");
+        return;
+    }
+    mut ev_id: String = pc.&.arg(0);
+    defer ev_id.deinit();
+
+    mut opts: ModifyScheduledEventOptions = ModifyScheduledEventOptions.empty();
+    mut new_name: String = pc.&.get_flag("name");
+    defer new_name.deinit();
+    if new_name.len() > 0 {
+        opts.name = PatchStr.of(new_name.as_str());
+    }
+    mut new_desc: String = pc.&.get_flag("desc");
+    defer new_desc.deinit();
+    if new_desc.len() > 0 {
+        opts.description = PatchStr.of(new_desc.as_str());
+    }
+    mut new_loc: String = pc.&.get_flag("location");
+    defer new_loc.deinit();
+    if new_loc.len() > 0 {
+        opts.location = PatchStr.of(new_loc.as_str());
+    }
+    mut status_s: String = pc.&.get_flag("status");
+    defer status_s.deinit();
+    if status_s.len() > 0 {
+        let sv: i64 = pr.parse_u64_str(status_s.as_str());
+        if sv >= 1 and sv <= 4 {
+            opts.status = PatchU64.of(@cast(u64, sv));
+        }
+    }
+
+    mut reason: String = pc.&.reason_or("Scheduled event edited via TinoGuard");
+    defer reason.deinit();
+
+    mut updated: ScheduledEventInfo = m_api.modify_scheduled_event(rest, gid, ev_id.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Event Update Failed", "Check `MANAGE_EVENTS` permission and event ID.");
+        return;
+    };
+    defer updated.deinit();
+
+    mut e: Embed = build_scheduled_event_embed(&updated, "Scheduled Event Updated");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_event_del(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Event ID", "Usage: `!event-del <event_id> [--reason \"...\"]`.");
+        return;
+    }
+    mut ev_id: String = pc.&.arg(0);
+    defer ev_id.deinit();
+    mut reason: String = pc.&.reason_or("Scheduled event deleted via TinoGuard");
+    defer reason.deinit();
+
+    m_api.delete_scheduled_event(rest, gid, ev_id.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Event Delete Failed", "Check `MANAGE_EVENTS` permission and event ID.");
+        return;
+    };
+    send_ok(rest, st, ch_id, "Scheduled Event Deleted", "The scheduled event has been deleted.");
+}

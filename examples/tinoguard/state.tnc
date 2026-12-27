@@ -13,7 +13,7 @@ import std.json.writer as jw;
 import std.string as s;
 
 pub const BOT_NAME: str = "TinoGuard";
-pub const BOT_VERSION: str = "0.2.0-m3";
+pub const BOT_VERSION: str = "0.2.0-m4";
 pub const DEFAULT_PREFIX: str = "!";
 pub const MAX_WARNINGS_STORED: usize = 512;
 pub const MAX_PENDING_CONFIRMS: usize = 64;

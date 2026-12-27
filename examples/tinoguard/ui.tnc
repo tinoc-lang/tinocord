@@ -228,8 +228,8 @@ pub proc build_help_embed(page_raw: u32, prefix: str): Embed {
     } else {
         e.set_title("TinoGuard Help — Guilds, Moderation, Expressions & Self-Test (M4-M5)");
         e.set_description("Exercises Phases 2, 9, and 10: gradient roles, bulk-ban, Audit Logs, AutoMod, Scheduled Events, Emojis & Stickers.");
-        e.add_field("Guilds & Moderation (Upcoming M4)", "`!serverinfo`, `!whois`, `!timeout`, `!role`, `!bulkban`, `!audit`, `!automod`, `!event`", false);
-        e.add_field("Expressions & Live Suite (Upcoming M4-M5)", "`!emoji-*`, `!sticker-*`, `!cdn`, `!selftest` / `/selftest`", false);
+        e.add_field("Guilds & Moderation (Live in M4)", "`!serverinfo`, `/serverinfo`, `!whois`, `!nick`, `!timeout`, `!untimeout`, `!kick`, `!ban`, `!unban`, `!bulkban`, `!mkrole`, `!delrole`, `!addrole`, `!rmrole`, `!audit`, `!automod-add/toggle/del`, `!event-create/edit/del`", false);
+        e.add_field("Expressions (Live in M4) & Self-Test (M5)", "`!emoji-create/rename/del`, `!app-emoji-create/del`, `!sticker-create/edit/del`, `!cdn` · Upcoming M5: `!selftest` / `/selftest`", false);
     }
     return e;
 }

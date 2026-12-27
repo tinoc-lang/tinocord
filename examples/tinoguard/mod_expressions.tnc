@@ -1,0 +1,445 @@
+//! TinoGuard Expressions & CDN Module (`examples/tinoguard/mod_expressions.tnc`).
+//!
+//! Exercises `tinocord` v0.2.0 Phase 2 (`src/cdn.tnc`) and Phase 10B (`src/expressions.tnc`):
+//! - `!emoji-create <name> [--data <data_uri>]`               — Create guild emoji
+//! - `!emoji-rename <emoji_id> <new_name>`                    — Rename guild emoji
+//! - `!emoji-del <emoji_id>`                                  — Delete guild emoji
+//! - `!app-emoji-create <app_id> <name> [--data <data_uri>]`  — Create application emoji
+//! - `!app-emoji-del <app_id> <emoji_id>`                     — Delete application emoji
+//! - `!sticker-create <name> <tags> [--desc "..."]`           — Multipart guild sticker upload
+//! - `!sticker-edit <sticker_id> [--name] [--desc] [--tags]`  — Tri-state sticker edit
+//! - `!sticker-del <sticker_id>`                              — Delete guild sticker
+//! - `!cdn <avatar|default-avatar|icon|emoji|sticker|event|sound> <id> [hash] [--size 256]`
+
+import std.collections.string : String;
+import std.string as s;
+import ...src.rest : RestClient;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.patch : PatchStr;
+import ...src.cdn as cdn;
+import ...src.cdn : ImageFormat;
+import ...src.expressions as expr;
+import ...src.expressions : EmojiInfo, StickerInfo, CreateGuildEmojiOptions, ModifyGuildEmojiOptions, CreateAppEmojiOptions, CreateGuildStickerOptions, ModifyGuildStickerOptions, STICKER_FORMAT_PNG, STICKER_FORMAT_APNG, STICKER_FORMAT_LOTTIE, STICKER_FORMAT_GIF;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .ui;
+
+/// Valid 1x1 blurple PNG as a data URI for zero-setup `!emoji-create` testing.
+pub const SAMPLE_PNG_DATA_URI: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// Minimal valid 1x1 PNG byte array (67 bytes) for zero-setup multipart `!sticker-create` testing.
+const SAMPLE_PNG_BYTES: [67]u8 = [
+    137, 80, 78, 71, 13, 10, 26, 10,
+    0, 0, 0, 13, 73, 72, 68, 82,
+    0, 0, 0, 1, 0, 0, 0, 1,
+    8, 6, 0, 0, 0, 31, 21, 196,
+    137, 0, 0, 0, 10, 73, 68, 65,
+    84, 120, 156, 99, 96, 0, 0, 0,
+    2, 0, 1, 226, 33, 188, 51, 0,
+    0, 0, 0, 73, 69, 78, 68, 174,
+    66, 96, 130,
+];
+
+// === Pure Helpers (Unit-Testable) ===
+
+pub proc sticker_format_label(fmt: i64): str {
+    if fmt == @cast(i64, STICKER_FORMAT_PNG) {
+        return "PNG";
+    }
+    if fmt == @cast(i64, STICKER_FORMAT_APNG) {
+        return "APNG";
+    }
+    if fmt == @cast(i64, STICKER_FORMAT_LOTTIE) {
+        return "Lottie JSON";
+    }
+    if fmt == @cast(i64, STICKER_FORMAT_GIF) {
+        return "GIF";
+    }
+    return "Unknown";
+}
+
+pub proc build_emoji_info_embed(info: &EmojiInfo, heading: str): Embed {
+    mut e: Embed = ui.embed_success(heading, "Custom emoji metadata.");
+    e.add_field("Name", info.&.name.as_str(), true);
+    e.add_field("Emoji ID", info.&.id.as_str(), true);
+    if info.&.animated {
+        e.add_field("Animated", "Yes", true);
+    } else {
+        e.add_field("Animated", "No", true);
+    }
+    mut url: String = cdn.custom_emoji_url(info.&.id.as_str(), info.&.animated, ImageFormat.Auto, 128);
+    e.add_field("CDN URL", url.as_str(), false);
+    url.deinit();
+    return e;
+}
+
+pub proc build_sticker_info_embed(st_info: &StickerInfo, heading: str): Embed {
+    mut desc: str = st_info.&.description.as_str();
+    if desc.len == 0 {
+        desc = "Guild sticker metadata.";
+    }
+    mut e: Embed = ui.embed_success(heading, desc);
+    e.add_field("Name", st_info.&.name.as_str(), true);
+    e.add_field("Sticker ID", st_info.&.id.as_str(), true);
+    e.add_field("Tags", st_info.&.tags.as_str(), true);
+    e.add_field("Format", sticker_format_label(st_info.&.format_type), true);
+    mut fmt_u8: u8 = 1;
+    if st_info.&.format_type >= 1 and st_info.&.format_type <= 4 {
+        fmt_u8 = @cast(u8, st_info.&.format_type);
+    }
+    mut url: String = cdn.sticker_url(st_info.&.id.as_str(), fmt_u8);
+    e.add_field("CDN URL", url.as_str(), false);
+    url.deinit();
+    return e;
+}
+
+/// Builds a canonical Discord CDN URL for `!cdn <kind> <id> [hash] [--size N]`.
+/// Returns an empty string on unknown `kind` or missing required parameters.
+pub proc build_cdn_url_for_kind(kind: str, id: str, hash: str, size: u32): String {
+    if s.eq(kind, "emoji") and id.len > 0 {
+        return cdn.custom_emoji_url(id, false, ImageFormat.Auto, size);
+    }
+    if s.eq(kind, "icon") and id.len > 0 and hash.len > 0 {
+        return cdn.guild_icon_url(id, hash, ImageFormat.Auto, size);
+    }
+    if s.eq(kind, "avatar") and id.len > 0 and hash.len > 0 {
+        return cdn.user_avatar_url(id, hash, ImageFormat.Auto, size);
+    }
+    if s.eq(kind, "default-avatar") and id.len > 0 {
+        let uid: i64 = pr.parse_u64_str(id);
+        if uid >= 0 {
+            return cdn.default_user_avatar_url(@cast(u64, uid));
+        }
+        return String.from_str("");
+    }
+    if s.eq(kind, "sticker") and id.len > 0 {
+        return cdn.sticker_url(id, 1);
+    }
+    if s.eq(kind, "event") and id.len > 0 and hash.len > 0 {
+        return cdn.scheduled_event_cover_url(id, hash, ImageFormat.Auto, size);
+    }
+    if s.eq(kind, "sound") and id.len > 0 {
+        return cdn.soundboard_sound_url(id);
+    }
+    return String.from_str("");
+}
+
+// === Internal Send Helpers ===
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+// === Prefix Command Handlers ===
+
+pub proc handle_emoji_create(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Emoji Name", "Usage: `!emoji-create <name> [--data \"data:image/png;base64,...\"]`.");
+        return;
+    }
+    mut name: String = pc.&.arg(0);
+    defer name.deinit();
+    mut data_uri: String = pc.&.get_flag("data");
+    defer data_uri.deinit();
+    mut img_src: str = SAMPLE_PNG_DATA_URI;
+    if data_uri.len() > 0 {
+        img_src = data_uri.as_str();
+    }
+
+    let opts: CreateGuildEmojiOptions = CreateGuildEmojiOptions.new(name.as_str(), img_src);
+    mut reason: String = pc.&.reason_or("Guild emoji created via TinoGuard");
+    defer reason.deinit();
+
+    mut created: EmojiInfo = expr.create_guild_emoji(rest, gid, opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Emoji Creation Failed", "Check `CREATE_GUILD_EXPRESSIONS` and ensure name is 2–32 alphanumeric/underscore chars.");
+        return;
+    };
+    defer created.deinit();
+
+    mut e: Embed = build_emoji_info_embed(&created, "Guild Emoji Created");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_emoji_rename(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!emoji-rename <emoji_id> <new_name>`.");
+        return;
+    }
+    mut eid: String = pc.&.arg(0);
+    defer eid.deinit();
+    mut new_name: String = pc.&.arg(1);
+    defer new_name.deinit();
+
+    mut opts: ModifyGuildEmojiOptions = ModifyGuildEmojiOptions.empty();
+    opts.name = PatchStr.of(new_name.as_str());
+
+    mut reason: String = pc.&.reason_or("Guild emoji renamed via TinoGuard");
+    defer reason.deinit();
+
+    mut updated: EmojiInfo = expr.modify_guild_emoji(rest, gid, eid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Emoji Rename Failed", "Check `MANAGE_GUILD_EXPRESSIONS` and emoji ID.");
+        return;
+    };
+    defer updated.deinit();
+
+    mut e: Embed = build_emoji_info_embed(&updated, "Guild Emoji Renamed");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_emoji_del(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Emoji ID", "Usage: `!emoji-del <emoji_id>`.");
+        return;
+    }
+    mut eid: String = pc.&.arg(0);
+    defer eid.deinit();
+    mut reason: String = pc.&.reason_or("Guild emoji deleted via TinoGuard");
+    defer reason.deinit();
+
+    expr.delete_guild_emoji(rest, gid, eid.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Emoji Delete Failed", "Check `MANAGE_GUILD_EXPRESSIONS` and emoji ID.");
+        return;
+    };
+    send_ok(rest, st, ch_id, "Guild Emoji Deleted", "The guild emoji has been deleted.");
+}
+
+pub proc handle_app_emoji_create(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!app-emoji-create <app_id> <name> [--data \"data:image/png;base64,...\"]`.");
+        return;
+    }
+    mut app_id: String = pc.&.arg(0);
+    defer app_id.deinit();
+    mut name: String = pc.&.arg(1);
+    defer name.deinit();
+    mut data_uri: String = pc.&.get_flag("data");
+    defer data_uri.deinit();
+    mut img_src: str = SAMPLE_PNG_DATA_URI;
+    if data_uri.len() > 0 {
+        img_src = data_uri.as_str();
+    }
+
+    let opts: CreateAppEmojiOptions = CreateAppEmojiOptions.new(name.as_str(), img_src);
+    mut created: EmojiInfo = expr.create_app_emoji(rest, app_id.as_str(), opts) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "App Emoji Create Failed", "Verify your Application ID and emoji name.");
+        return;
+    };
+    defer created.deinit();
+
+    mut e: Embed = build_emoji_info_embed(&created, "Application Emoji Created");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_app_emoji_del(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!app-emoji-del <app_id> <emoji_id>`.");
+        return;
+    }
+    mut app_id: String = pc.&.arg(0);
+    defer app_id.deinit();
+    mut eid: String = pc.&.arg(1);
+    defer eid.deinit();
+
+    expr.delete_app_emoji(rest, app_id.as_str(), eid.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "App Emoji Delete Failed", "Verify Application ID and emoji ID.");
+        return;
+    };
+    send_ok(rest, st, ch_id, "Application Emoji Deleted", "The application emoji has been deleted.");
+}
+
+pub proc handle_sticker_create(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!sticker-create <name> <tags> [--desc \"...\"]`.");
+        return;
+    }
+    mut name: String = pc.&.arg(0);
+    defer name.deinit();
+    mut tags: String = pc.&.arg(1);
+    defer tags.deinit();
+    mut desc: String = pc.&.get_flag("desc");
+    defer desc.deinit();
+
+    let opts: CreateGuildStickerOptions = CreateGuildStickerOptions {
+        .name = name.as_str(),
+        .description = desc.as_str(),
+        .tags = tags.as_str(),
+        .filename = "tinoguard_sticker.png",
+        .content_type = "image/png",
+        .file_bytes = SAMPLE_PNG_BYTES[0..67],
+    };
+    mut reason: String = pc.&.reason_or("Guild sticker created via TinoGuard");
+    defer reason.deinit();
+
+    mut created: StickerInfo = expr.create_guild_sticker(rest, gid, opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Sticker Creation Failed", "Check `CREATE_GUILD_EXPRESSIONS` and guild sticker slots.");
+        return;
+    };
+    defer created.deinit();
+
+    mut e: Embed = build_sticker_info_embed(&created, "Guild Sticker Created");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_sticker_edit(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Sticker ID", "Usage: `!sticker-edit <sticker_id> [--name \"...\"] [--desc \"...\"] [--tags \"...\"]`.");
+        return;
+    }
+    mut sid: String = pc.&.arg(0);
+    defer sid.deinit();
+
+    mut opts: ModifyGuildStickerOptions = ModifyGuildStickerOptions.empty();
+    mut new_name: String = pc.&.get_flag("name");
+    defer new_name.deinit();
+    if new_name.len() > 0 {
+        opts.name = PatchStr.of(new_name.as_str());
+    }
+    mut new_desc: String = pc.&.get_flag("desc");
+    defer new_desc.deinit();
+    if new_desc.len() > 0 {
+        opts.description = PatchStr.of(new_desc.as_str());
+    }
+    mut new_tags: String = pc.&.get_flag("tags");
+    defer new_tags.deinit();
+    if new_tags.len() > 0 {
+        opts.tags = PatchStr.of(new_tags.as_str());
+    }
+
+    mut reason: String = pc.&.reason_or("Guild sticker edited via TinoGuard");
+    defer reason.deinit();
+
+    mut updated: StickerInfo = expr.modify_guild_sticker(rest, gid, sid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Sticker Edit Failed", "Check `MANAGE_GUILD_EXPRESSIONS` and sticker ID.");
+        return;
+    };
+    defer updated.deinit();
+
+    mut e: Embed = build_sticker_info_embed(&updated, "Guild Sticker Updated");
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_sticker_del(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Sticker ID", "Usage: `!sticker-del <sticker_id>`.");
+        return;
+    }
+    mut sid: String = pc.&.arg(0);
+    defer sid.deinit();
+    mut reason: String = pc.&.reason_or("Guild sticker deleted via TinoGuard");
+    defer reason.deinit();
+
+    expr.delete_guild_sticker(rest, gid, sid.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Sticker Delete Failed", "Check `MANAGE_GUILD_EXPRESSIONS` and sticker ID.");
+        return;
+    };
+    send_ok(rest, st, ch_id, "Guild Sticker Deleted", "The guild sticker has been deleted.");
+}
+
+pub proc handle_cdn(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!cdn <avatar|default-avatar|icon|emoji|sticker|event|sound> <id> [hash] [--size 256]`.");
+        return;
+    }
+    mut kind: String = pc.&.arg(0);
+    defer kind.deinit();
+    mut raw_id: String = pc.&.arg(1);
+    mut id: String = pr.extract_snowflake_id(raw_id.as_str());
+    raw_id.deinit();
+    defer id.deinit();
+    mut hash: String = pc.&.arg(2);
+    defer hash.deinit();
+
+    mut size: u32 = 256;
+    mut size_raw: String = pc.&.get_flag("size");
+    defer size_raw.deinit();
+    if size_raw.len() > 0 {
+        let sv: i64 = pr.parse_u64_str(size_raw.as_str());
+        if sv > 0 {
+            size = @cast(u32, sv);
+        }
+    }
+
+    mut url: String = build_cdn_url_for_kind(kind.as_str(), id.as_str(), hash.as_str(), size);
+    defer url.deinit();
+    if url.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid CDN Spec", "Check the asset kind and provide a hash for `avatar`, `icon`, or `event`.");
+        return;
+    }
+
+    mut e: Embed = ui.embed_info("Discord CDN Asset URL", url.as_str());
+    defer e.deinit();
+    e.add_field("Kind", kind.as_str(), true);
+    e.add_field("ID", id.as_str(), true);
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}

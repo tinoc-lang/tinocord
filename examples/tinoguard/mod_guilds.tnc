@@ -1,0 +1,723 @@
+//! TinoGuard Guilds, Members, Roles & Bans Module (`examples/tinoguard/mod_guilds.tnc`).
+//!
+//! Exercises `tinocord` v0.2.0 Phase 9 (`src/guilds.tnc`):
+//! - `!serverinfo` / `/serverinfo`  — Guild metadata & approximate counts
+//! - `!whois [@user|id]`            — Member profile, timeout & flags
+//! - `!nick <@user> <nick|--clear>` — Tri-state nickname modification
+//! - `!timeout <@user> <iso>`       — Set member communication_disabled_until
+//! - `!untimeout <@user>`           — Clear member timeout (tri-state null)
+//! - `!kick <@user> [--reason]`     — Kick guild member with audit reason
+//! - `!ban <@user> [--delete-secs]` — Button-confirmed single ban
+//! - `!unban <user_id>`             — Remove guild ban
+//! - `!bulkban <u1> <u2> ...`       — Button-confirmed bulk-ban (up to 200 users)
+//! - `!mkrole <name> [--color #HEX] [--color2 #HEX] [--hoist] [--mentionable]`
+//! - `!delrole <role_id>`           — Delete guild role
+//! - `!addrole <@user> <role_id>`   — Assign role to member
+//! - `!rmrole <@user> <role_id>`    — Remove role from member
+
+import std.time;
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.string as s;
+import ...src.error : DiscordErr;
+import ...src.rest : RestClient;
+import ...src.events : MessageEvent;
+import ...src.embed as emb;
+import ...src.embed : Embed;
+import ...src.components : ActionRow;
+import ...src.patch : PatchStr;
+import ...src.guilds as g_mod;
+import ...src.guilds : GuildInfo, GuildMemberInfo, ModifyMemberOptions, CreateRoleOptions, RoleColors, RoleInfo, BulkBanResult, MAX_BAN_DELETE_SECONDS;
+import .state : BotState;
+import .parser as pr;
+import .parser : ParsedCommand;
+import .ui;
+
+// === Pure Helpers (Unit-Testable) ===
+
+proc hex_nibble(ch: u8): i64 {
+    if ch >= 48 and ch <= 57 {
+        return @cast(i64, ch - 48);
+    }
+    if ch >= 65 and ch <= 70 {
+        return @cast(i64, ch - 65) + 10;
+    }
+    if ch >= 97 and ch <= 102 {
+        return @cast(i64, ch - 97) + 10;
+    }
+    return -1;
+}
+
+/// Parses `#RRGGBB`, `0xRRGGBB`, or `RRGGBB` into `0..0xFFFFFF`, or `-1` if invalid.
+pub proc parse_hex_color(raw: str): i64 {
+    mut start: usize = 0;
+    if raw.len == 7 and raw[0] == 35 {
+        start = 1;
+    } else if raw.len == 8 and raw[0] == 48 and (raw[1] == 120 or raw[1] == 88) {
+        start = 2;
+    } else if raw.len != 6 {
+        return -1;
+    }
+    mut acc: i64 = 0;
+    mut i: usize = 0;
+    while i < 6 {
+        let nib: i64 = hex_nibble(raw[start + i]);
+        if nib < 0 {
+            return -1;
+        }
+        acc = (acc * 16) + nib;
+        i = i + 1;
+    }
+    return acc;
+}
+
+/// Encodes `delete_message_seconds|target_csv` for confirmation button payloads.
+pub proc encode_ban_spec(delete_secs: u32, targets_csv: str): String {
+    mut out: String = String.from_str("");
+    out.push_u64(@cast(u64, delete_secs));
+    out.push_byte(124); // '|'
+    out.push_str(targets_csv);
+    return out;
+}
+
+/// Decodes `delete_message_seconds` from `delete_secs|targets_csv`.
+pub proc decode_ban_delete_secs(spec: str): u32 {
+    mut sep: usize = 0;
+    while sep < spec.len and spec[sep] != 124 {
+        sep = sep + 1;
+    }
+    if sep == 0 or sep >= spec.len {
+        return 0;
+    }
+    let val: i64 = pr.parse_u64_str(spec[0..sep]);
+    if val < 0 {
+        return 0;
+    }
+    if val > @cast(i64, MAX_BAN_DELETE_SECONDS) {
+        return MAX_BAN_DELETE_SECONDS;
+    }
+    return @cast(u32, val);
+}
+
+/// Decodes the `targets_csv` portion from `delete_secs|targets_csv`.
+pub proc decode_ban_targets_csv(spec: str): str {
+    mut sep: usize = 0;
+    while sep < spec.len and spec[sep] != 124 {
+        sep = sep + 1;
+    }
+    if sep + 1 >= spec.len {
+        return "";
+    }
+    return spec[(sep + 1)..spec.len];
+}
+
+pub proc build_guild_info_embed(g: &GuildInfo): Embed {
+    mut desc: String = String.from_str(g.&.description.as_str());
+    if desc.len() == 0 {
+        desc.push_str("Guild metadata retrieved via `GET /guilds/{id}?with_counts=true`.");
+    }
+    defer desc.deinit();
+
+    mut e: Embed = ui.embed_info(g.&.name.as_str(), desc.as_str());
+    e.add_field("Guild ID", g.&.id.as_str(), true);
+    e.add_field("Owner ID", g.&.owner_id.as_str(), true);
+
+    mut loc: str = g.&.preferred_locale.as_str();
+    if loc.len == 0 {
+        loc = "en-US";
+    }
+    e.add_field("Locale", loc, true);
+
+    mut tier_s: String = String.from_str("Tier ");
+    tier_s.push_i64(g.&.premium_tier);
+    e.add_field("Boost Tier", tier_s.as_str(), true);
+    tier_s.deinit();
+
+    mut cnt_s: String = String.from_str("");
+    cnt_s.push_i64(g.&.approximate_member_count);
+    e.add_field("Approx. Members", cnt_s.as_str(), true);
+    cnt_s.deinit();
+
+    return e;
+}
+
+pub proc build_member_info_embed(m: &GuildMemberInfo): Embed {
+    mut title: String = String.from_str("Member: ");
+    if m.&.username.len() > 0 {
+        title.push_str(m.&.username.as_str());
+    } else {
+        title.push_str(m.&.user_id.as_str());
+    }
+    defer title.deinit();
+
+    mut e: Embed = ui.embed_info(title.as_str(), "Guild member profile (`GET /guilds/{gid}/members/{uid}`).");
+    e.add_field("User ID", m.&.user_id.as_str(), true);
+
+    mut nick_s: str = m.&.nick.as_str();
+    if nick_s.len == 0 {
+        nick_s = "(none)";
+    }
+    e.add_field("Nickname", nick_s, true);
+
+    mut joined_s: str = m.&.joined_at.as_str();
+    if joined_s.len == 0 {
+        joined_s = "(unknown)";
+    }
+    e.add_field("Joined At", joined_s, true);
+
+    mut to_s: str = m.&.communication_disabled_until.as_str();
+    if to_s.len == 0 {
+        to_s = "None";
+    }
+    e.add_field("Timeout Until", to_s, true);
+
+    mut flags_s: String = String.from_str("");
+    flags_s.push_u64(m.&.flags.bits);
+    e.add_field("Member Flags", flags_s.as_str(), true);
+    flags_s.deinit();
+
+    mut voice_s: String = String.from_str("mute=");
+    if m.&.mute {
+        voice_s.push_str("yes");
+    } else {
+        voice_s.push_str("no");
+    }
+    voice_s.push_str(", deaf=");
+    if m.&.deaf {
+        voice_s.push_str("yes");
+    } else {
+        voice_s.push_str("no");
+    }
+    e.add_field("Voice State", voice_s.as_str(), true);
+    voice_s.deinit();
+
+    return e;
+}
+
+// === Internal Send Helpers ===
+
+proc send_err(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_error(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc send_ok(rest: RestClient, st: &mut BotState, ch_id: str, title: str, desc: str): void {
+    mut e: Embed = ui.embed_success(title, desc);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+proc parse_delete_secs_flag(pc: &ParsedCommand): u32 {
+    mut raw: String = pc.&.get_flag("delete-secs");
+    defer raw.deinit();
+    if raw.len() == 0 {
+        return 0;
+    }
+    let val: i64 = pr.parse_u64_str(raw.as_str());
+    if val <= 0 {
+        return 0;
+    }
+    if val > @cast(i64, MAX_BAN_DELETE_SECONDS) {
+        return MAX_BAN_DELETE_SECONDS;
+    }
+    return @cast(u32, val);
+}
+
+// === Prefix Command Handlers ===
+
+pub proc handle_serverinfo(rest: RestClient, st: &mut BotState, msg: &MessageEvent): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 {
+        send_err(rest, st, ch_id, "Guild Only", "`!serverinfo` must be used inside a server.");
+        return;
+    }
+    mut info: GuildInfo = g_mod.get_guild(rest, gid, true) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Guild Lookup Failed", "Could not fetch guild metadata.");
+        return;
+    };
+    defer info.deinit();
+
+    mut e: Embed = build_guild_info_embed(&info);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_whois(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 {
+        send_err(rest, st, ch_id, "Guild Only", "`!whois` must be used inside a server.");
+        return;
+    }
+    mut uid: String = String.from_str(msg.&.author_id.as_str());
+    if pc.&.arg_count() > 0 {
+        mut raw: String = pc.&.arg(0);
+        mut parsed: String = pr.extract_snowflake_id(raw.as_str());
+        raw.deinit();
+        if parsed.len() > 0 {
+            uid.deinit();
+            uid = parsed;
+        } else {
+            parsed.deinit();
+        }
+    }
+    defer uid.deinit();
+
+    mut member: GuildMemberInfo = g_mod.get_guild_member(rest, gid, uid.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Member Not Found", "Could not fetch that guild member.");
+        return;
+    };
+    defer member.deinit();
+
+    mut e: Embed = build_member_info_embed(&member);
+    defer e.deinit();
+    mut sent = emb.send_embed(rest, ch_id, "", &e) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return;
+    };
+    sent.deinit();
+}
+
+pub proc handle_nick(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!nick <@user> <new_nick>` or `!nick <@user> --clear`.");
+        return;
+    }
+    mut raw: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw.as_str());
+    raw.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User", "Provide a valid user mention or Snowflake ID.");
+        return;
+    }
+
+    mut opts: ModifyMemberOptions = ModifyMemberOptions.empty();
+    mut new_nick: String = pc.&.join_args_from(1);
+    defer new_nick.deinit();
+    if pc.&.has_flag("clear") {
+        opts.nick = PatchStr.null_val();
+    } else if new_nick.len() > 0 {
+        opts.nick = PatchStr.of(new_nick.as_str());
+    } else {
+        send_err(rest, st, ch_id, "Missing Nickname", "Provide a new nickname or pass `--clear`.");
+        return;
+    }
+
+    mut reason: String = pc.&.reason_or("Nickname updated via TinoGuard");
+    defer reason.deinit();
+
+    mut updated: GuildMemberInfo = g_mod.modify_guild_member(rest, gid, uid.as_str(), opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Nickname Update Failed", "Check `MANAGE_NICKNAMES` and role hierarchy.");
+        return;
+    };
+    updated.deinit();
+    send_ok(rest, st, ch_id, "Nickname Updated", "Member nickname has been updated.");
+}
+
+pub proc handle_timeout(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, clear_mode: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        if clear_mode {
+            send_err(rest, st, ch_id, "Missing Target", "Usage: `!untimeout <@user> [--reason \"...\"]`.");
+        } else {
+            send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!timeout <@user> <iso8601_until> [--reason \"...\"]`.");
+        }
+        return;
+    }
+    mut raw: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw.as_str());
+    raw.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User", "Provide a valid user mention or Snowflake ID.");
+        return;
+    }
+
+    mut reason: String = pc.&.reason_or("Timeout updated via TinoGuard");
+    defer reason.deinit();
+
+    if clear_mode {
+        mut updated: GuildMemberInfo = g_mod.modify_guild_member(rest, gid, uid.as_str(), ModifyMemberOptions.clear_timeout(), reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Untimeout Failed", "Check `MODERATE_MEMBERS` permission.");
+            return;
+        };
+        updated.deinit();
+        send_ok(rest, st, ch_id, "Timeout Cleared", "Member communication timeout has been removed.");
+        return;
+    }
+
+    if pc.&.arg_count() < 2 {
+        send_err(rest, st, ch_id, "Missing Timestamp", "Provide an ISO8601 UTC timestamp, e.g. `2026-12-28T00:00:00Z`.");
+        return;
+    }
+    mut until_iso: String = pc.&.arg(1);
+    defer until_iso.deinit();
+
+    mut updated: GuildMemberInfo = g_mod.modify_guild_member(rest, gid, uid.as_str(), ModifyMemberOptions.timeout(until_iso.as_str()), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Timeout Failed", "Check `MODERATE_MEMBERS` and ensure timestamp is within 28 days.");
+        return;
+    };
+    updated.deinit();
+
+    mut desc: String = String.from_str("Timed out <@");
+    desc.push_str(uid.as_str());
+    desc.push_str("> until `");
+    desc.push_str(until_iso.as_str());
+    desc.push_str("`.");
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Member Timed Out", desc.as_str());
+}
+
+pub proc handle_kick(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Target", "Usage: `!kick <@user> [--reason \"...\"]`.");
+        return;
+    }
+    mut raw: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw.as_str());
+    raw.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User", "Provide a valid user mention or Snowflake ID.");
+        return;
+    }
+    mut reason: String = pc.&.reason_or("Kicked via TinoGuard");
+    defer reason.deinit();
+
+    g_mod.kick_guild_member(rest, gid, uid.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Kick Failed", "Check `KICK_MEMBERS` and role hierarchy.");
+        return;
+    };
+    mut desc: String = String.from_str("Kicked <@");
+    desc.push_str(uid.as_str());
+    desc.push_str(">.");
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Member Kicked", desc.as_str());
+}
+
+pub proc handle_ban_request(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Target", "Usage: `!ban <@user|id> [--delete-secs N] [--reason \"...\"]`.");
+        return;
+    }
+    mut raw: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw.as_str());
+    raw.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User", "Provide a valid user mention or Snowflake ID.");
+        return;
+    }
+
+    let del_secs: u32 = parse_delete_secs_flag(pc);
+    mut spec: String = encode_ban_spec(del_secs, uid.as_str());
+    defer spec.deinit();
+    mut reason: String = pc.&.reason_or("Banned via TinoGuard");
+    defer reason.deinit();
+
+    let cid: u64 = st.&.create_confirm("ban", msg.&.author_id.as_str(), gid, ch_id, spec.as_str(), reason.as_str(), time.unix_ms());
+
+    mut details: String = String.from_str("Ban user <@");
+    details.push_str(uid.as_str());
+    details.push_str("> (`");
+    details.push_str(uid.as_str());
+    details.push_str("`) with `delete_message_seconds=");
+    details.push_u64(@cast(u64, del_secs));
+    details.push_str("`?");
+    defer details.deinit();
+
+    mut e: Embed = ui.build_confirm_embed(cid, "Confirm Ban", details.as_str(), reason.as_str());
+    defer e.deinit();
+    mut row: ActionRow = ui.build_confirm_row(cid);
+    defer row.deinit();
+    ui.send_embed_with_row(rest, ch_id, "", &e, &row) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+    };
+}
+
+pub proc execute_confirmed_ban(rest: RestClient, st: &mut BotState, guild_id: str, spec: str, reason: str): DiscordErr!String {
+    let del_secs: u32 = decode_ban_delete_secs(spec);
+    let uid: str = decode_ban_targets_csv(spec);
+    if uid.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    g_mod.ban_guild_member(rest, guild_id, uid, del_secs, reason) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return DiscordErr.HttpError;
+    };
+    return String.from_str(uid);
+}
+
+pub proc handle_unban(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing User ID", "Usage: `!unban <user_id> [--reason \"...\"]`.");
+        return;
+    }
+    mut raw: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw.as_str());
+    raw.deinit();
+    defer uid.deinit();
+    if uid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid User ID", "Provide a valid Snowflake user ID.");
+        return;
+    }
+    mut reason: String = pc.&.reason_or("Unbanned via TinoGuard");
+    defer reason.deinit();
+
+    g_mod.unban_guild_member(rest, gid, uid.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Unban Failed", "Check `BAN_MEMBERS` or verify the user is banned.");
+        return;
+    };
+    mut desc: String = String.from_str("Unbanned user `");
+    desc.push_str(uid.as_str());
+    desc.push_str("`.");
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Member Unbanned", desc.as_str());
+}
+
+pub proc handle_bulkban_request(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Targets", "Usage: `!bulkban <@u1|id1> <@u2|id2> ... [--delete-secs N] [--reason \"...\"]`.");
+        return;
+    }
+
+    mut csv: String = String.from_str("");
+    defer csv.deinit();
+    mut count: usize = 0;
+    mut i: usize = 0;
+    while i < pc.&.arg_count() {
+        mut raw: String = pc.&.arg(i);
+        mut uid: String = pr.extract_snowflake_id(raw.as_str());
+        raw.deinit();
+        if uid.len() > 0 {
+            if count > 0 {
+                csv.push_byte(44); // ','
+            }
+            csv.push_str(uid.as_str());
+            count = count + 1;
+        }
+        uid.deinit();
+        i = i + 1;
+    }
+    if count == 0 {
+        send_err(rest, st, ch_id, "No Valid Users", "Provide at least one valid user mention or Snowflake ID.");
+        return;
+    }
+
+    let del_secs: u32 = parse_delete_secs_flag(pc);
+    mut spec: String = encode_ban_spec(del_secs, csv.as_str());
+    defer spec.deinit();
+    mut reason: String = pc.&.reason_or("Bulk-ban via TinoGuard");
+    defer reason.deinit();
+
+    let cid: u64 = st.&.create_confirm("bulkban", msg.&.author_id.as_str(), gid, ch_id, spec.as_str(), reason.as_str(), time.unix_ms());
+
+    mut details: String = String.from_str("Bulk-ban **");
+    details.push_u64(@cast(u64, count));
+    details.push_str("** user(s) via `POST /guilds/{id}/bulk-ban` (`delete_message_seconds=");
+    details.push_u64(@cast(u64, del_secs));
+    details.push_str("`)?");
+    defer details.deinit();
+
+    mut e: Embed = ui.build_confirm_embed(cid, "Confirm Bulk-Ban", details.as_str(), reason.as_str());
+    defer e.deinit();
+    mut row: ActionRow = ui.build_confirm_row(cid);
+    defer row.deinit();
+    ui.send_embed_with_row(rest, ch_id, "", &e, &row) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+    };
+}
+
+pub proc execute_confirmed_bulkban(rest: RestClient, st: &mut BotState, guild_id: str, spec: str, reason: str): DiscordErr!BulkBanResult {
+    let del_secs: u32 = decode_ban_delete_secs(spec);
+    let csv: str = decode_ban_targets_csv(spec);
+    if csv.len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut ids: Vec(str) = Vec(str).init();
+    defer ids.deinit();
+    mut start: usize = 0;
+    mut i: usize = 0;
+    while i <= csv.len {
+        if i == csv.len or csv[i] == 44 {
+            if i > start {
+                ids.push(csv[start..i]);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    let res: BulkBanResult = g_mod.bulk_ban_guild_members(rest, guild_id, ids.as_slice(), del_secs, reason) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        return DiscordErr.HttpError;
+    };
+    return res;
+}
+
+pub proc handle_mkrole(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Role Name", "Usage: `!mkrole <name> [--color #RRGGBB] [--color2 #RRGGBB] [--hoist] [--mentionable]`.");
+        return;
+    }
+
+    mut name: String = pc.&.join_args_from(0);
+    defer name.deinit();
+
+    mut c1_raw: String = pc.&.get_flag("color");
+    defer c1_raw.deinit();
+    mut c2_raw: String = pc.&.get_flag("color2");
+    defer c2_raw.deinit();
+
+    mut primary: u32 = 0;
+    if c1_raw.len() > 0 {
+        let parsed_c1: i64 = parse_hex_color(c1_raw.as_str());
+        if parsed_c1 < 0 {
+            send_err(rest, st, ch_id, "Invalid Color", "Use hex format like `--color #5865F2`.");
+            return;
+        }
+        primary = @cast(u32, parsed_c1);
+    }
+
+    mut opts: CreateRoleOptions = CreateRoleOptions.simple(name.as_str(), primary);
+    opts.hoist = pc.&.has_flag("hoist");
+    opts.mentionable = pc.&.has_flag("mentionable");
+
+    if c2_raw.len() > 0 {
+        let parsed_c2: i64 = parse_hex_color(c2_raw.as_str());
+        if parsed_c2 < 0 {
+            send_err(rest, st, ch_id, "Invalid Secondary Color", "Use hex format like `--color2 #EB459E`.");
+            return;
+        }
+        opts.has_colors = true;
+        opts.colors = RoleColors.gradient(primary, @cast(u32, parsed_c2));
+    } else if c1_raw.len() > 0 {
+        opts.has_colors = true;
+        opts.colors = RoleColors.solid(primary);
+    }
+
+    mut reason: String = pc.&.reason_or("Role created via TinoGuard");
+    defer reason.deinit();
+
+    mut created: RoleInfo = g_mod.create_guild_role(rest, gid, opts, reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Role Creation Failed", "Check `MANAGE_ROLES` permission.");
+        return;
+    };
+    defer created.deinit();
+
+    mut desc: String = String.from_str("Created role <@&");
+    desc.push_str(created.id.as_str());
+    desc.push_str("> (`");
+    desc.push_str(created.name.as_str());
+    desc.push_str("`).");
+    defer desc.deinit();
+    send_ok(rest, st, ch_id, "Role Created", desc.as_str());
+}
+
+pub proc handle_delrole(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() == 0 {
+        send_err(rest, st, ch_id, "Missing Role ID", "Usage: `!delrole <role_id> [--reason \"...\"]`.");
+        return;
+    }
+    mut raw: String = pc.&.arg(0);
+    mut rid: String = pr.extract_snowflake_id(raw.as_str());
+    raw.deinit();
+    defer rid.deinit();
+    if rid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid Role ID", "Provide a valid role mention or Snowflake ID.");
+        return;
+    }
+    mut reason: String = pc.&.reason_or("Role deleted via TinoGuard");
+    defer reason.deinit();
+
+    g_mod.delete_guild_role(rest, gid, rid.as_str(), reason.as_str()) catch {
+        st.&.errors_logged = st.&.errors_logged + 1;
+        send_err(rest, st, ch_id, "Delete Role Failed", "Check `MANAGE_ROLES` and role hierarchy.");
+        return;
+    };
+    send_ok(rest, st, ch_id, "Role Deleted", "Role has been deleted.");
+}
+
+pub proc handle_member_role(rest: RestClient, st: &mut BotState, msg: &MessageEvent, pc: &ParsedCommand, remove_mode: bool): void {
+    let ch_id: str = msg.&.channel_id.as_str();
+    let gid: str = msg.&.guild_id.as_str();
+    if gid.len == 0 or pc.&.arg_count() < 2 {
+        if remove_mode {
+            send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!rmrole <@user> <@role|role_id>`.");
+        } else {
+            send_err(rest, st, ch_id, "Missing Arguments", "Usage: `!addrole <@user> <@role|role_id>`.");
+        }
+        return;
+    }
+    mut raw_u: String = pc.&.arg(0);
+    mut uid: String = pr.extract_snowflake_id(raw_u.as_str());
+    raw_u.deinit();
+    defer uid.deinit();
+
+    mut raw_r: String = pc.&.arg(1);
+    mut rid: String = pr.extract_snowflake_id(raw_r.as_str());
+    raw_r.deinit();
+    defer rid.deinit();
+
+    if uid.len() == 0 or rid.len() == 0 {
+        send_err(rest, st, ch_id, "Invalid IDs", "Provide valid user and role mentions or Snowflake IDs.");
+        return;
+    }
+    mut reason: String = pc.&.reason_or("Member role updated via TinoGuard");
+    defer reason.deinit();
+
+    if remove_mode {
+        g_mod.remove_member_role(rest, gid, uid.as_str(), rid.as_str(), reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Remove Role Failed", "Check `MANAGE_ROLES` and role hierarchy.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Role Removed", "Removed role from member.");
+    } else {
+        g_mod.add_member_role(rest, gid, uid.as_str(), rid.as_str(), reason.as_str()) catch {
+            st.&.errors_logged = st.&.errors_logged + 1;
+            send_err(rest, st, ch_id, "Add Role Failed", "Check `MANAGE_ROLES` and role hierarchy.");
+            return;
+        };
+        send_ok(rest, st, ch_id, "Role Added", "Assigned role to member.");
+    }
+}

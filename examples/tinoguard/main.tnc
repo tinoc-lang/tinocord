@@ -45,6 +45,11 @@ import .mod_messages as m_msg;
 import .mod_polls as m_poll;
 import .mod_channels as m_ch;
 import .mod_threads as m_th;
+import .mod_guilds as m_g;
+import .mod_moderation as m_mod;
+import .mod_expressions as m_expr;
+import ...src.guilds as g_mod;
+import ...src.guilds : GuildInfo, BulkBanResult;
 import ...src.channels as ch_mod;
 import ...src.channels : ChannelInfo;
 import ...src.polls as polls;
@@ -426,6 +431,64 @@ proc on_message(rest: RestClient, msg: &MessageEvent): void {
         m_th.handle_thread_member_user(rest, &mut G_STATE_PTR.*, msg, &pc, false);
     } else if s.eq(cmd, "rmmember") {
         m_th.handle_thread_member_user(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "serverinfo") {
+        m_g.handle_serverinfo(rest, &mut G_STATE_PTR.*, msg);
+    } else if s.eq(cmd, "whois") {
+        m_g.handle_whois(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "nick") {
+        m_g.handle_nick(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "timeout") {
+        m_g.handle_timeout(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "untimeout") {
+        m_g.handle_timeout(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "kick") {
+        m_g.handle_kick(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "ban") {
+        m_g.handle_ban_request(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "unban") {
+        m_g.handle_unban(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "bulkban") {
+        m_g.handle_bulkban_request(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "mkrole") {
+        m_g.handle_mkrole(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "delrole") {
+        m_g.handle_delrole(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "addrole") {
+        m_g.handle_member_role(rest, &mut G_STATE_PTR.*, msg, &pc, false);
+    } else if s.eq(cmd, "rmrole") {
+        m_g.handle_member_role(rest, &mut G_STATE_PTR.*, msg, &pc, true);
+    } else if s.eq(cmd, "audit") {
+        m_mod.handle_audit(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "automod-add") {
+        m_mod.handle_automod_add(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "automod-toggle") {
+        m_mod.handle_automod_toggle(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "automod-del") {
+        m_mod.handle_automod_del(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "event-create") {
+        m_mod.handle_event_create(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "event-edit") {
+        m_mod.handle_event_edit(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "event-del") {
+        m_mod.handle_event_del(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "emoji-create") {
+        m_expr.handle_emoji_create(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "emoji-rename") {
+        m_expr.handle_emoji_rename(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "emoji-del") {
+        m_expr.handle_emoji_del(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "app-emoji-create") {
+        m_expr.handle_app_emoji_create(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "app-emoji-del") {
+        m_expr.handle_app_emoji_del(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "sticker-create") {
+        m_expr.handle_sticker_create(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "sticker-edit") {
+        m_expr.handle_sticker_edit(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "sticker-del") {
+        m_expr.handle_sticker_del(rest, &mut G_STATE_PTR.*, msg, &pc);
+    } else if s.eq(cmd, "cdn") {
+        m_expr.handle_cdn(rest, &mut G_STATE_PTR.*, msg, &pc);
     }
 }
 
@@ -489,6 +552,8 @@ proc handle_button_click(rest: RestClient, interaction: &InteractionEvent): void
         defer kind_copy.deinit();
         mut target_copy: String = String.from_str(rec.target_spec.as_str());
         defer target_copy.deinit();
+        mut guild_copy: String = String.from_str(rec.guild_id.as_str());
+        defer guild_copy.deinit();
         mut ch_copy: String = String.from_str(rec.channel_id.as_str());
         defer ch_copy.deinit();
         mut reason_copy: String = String.from_str(rec.reason.as_str());
@@ -496,6 +561,50 @@ proc handle_button_click(rest: RestClient, interaction: &InteractionEvent): void
         G_STATE_PTR.*.consume_confirm(u_idx);
 
         if s.eq(bid.action.as_str(), "yes") {
+            if s.eq(kind_copy.as_str(), "ban") {
+                mut banned_uid: String = m_g.execute_confirmed_ban(rest, &mut G_STATE_PTR.*, guild_copy.as_str(), target_copy.as_str(), reason_copy.as_str()) catch {
+                    mut err_e: Embed = ui.embed_error("Ban Failed", "Discord rejected the ban request (check `BAN_MEMBERS` and role hierarchy).");
+                    defer err_e.deinit();
+                    ui.update_interaction_embed_clear_components(rest, interaction, &err_e) catch {};
+                    return;
+                };
+                defer banned_uid.deinit();
+                mut desc: String = String.from_str("Banned <@");
+                desc.push_str(banned_uid.as_str());
+                desc.push_str("> (`");
+                desc.push_str(banned_uid.as_str());
+                desc.push_str("`) by <@");
+                desc.push_str(interaction.&.user_id.as_str());
+                desc.push_str(">.");
+                defer desc.deinit();
+                mut ok_e: Embed = ui.embed_success("Member Banned", desc.as_str());
+                defer ok_e.deinit();
+                ui.update_interaction_embed_clear_components(rest, interaction, &ok_e) catch {
+                    G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+                };
+                return;
+            }
+            if s.eq(kind_copy.as_str(), "bulkban") {
+                mut bres: BulkBanResult = m_g.execute_confirmed_bulkban(rest, &mut G_STATE_PTR.*, guild_copy.as_str(), target_copy.as_str(), reason_copy.as_str()) catch {
+                    mut err_e: Embed = ui.embed_error("Bulk-Ban Failed", "Discord rejected the bulk-ban request (check `BAN_MEMBERS` & `MANAGE_GUILD`).");
+                    defer err_e.deinit();
+                    ui.update_interaction_embed_clear_components(rest, interaction, &err_e) catch {};
+                    return;
+                };
+                defer bres.deinit();
+                mut desc: String = String.from_str("Bulk-ban complete: **");
+                desc.push_u64(@cast(u64, bres.banned_users.len()));
+                desc.push_str("** banned, **");
+                desc.push_u64(@cast(u64, bres.failed_users.len()));
+                desc.push_str("** failed.");
+                defer desc.deinit();
+                mut ok_e: Embed = ui.embed_success("Bulk-Ban Complete", desc.as_str());
+                defer ok_e.deinit();
+                ui.update_interaction_embed_clear_components(rest, interaction, &ok_e) catch {
+                    G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+                };
+                return;
+            }
             if s.eq(kind_copy.as_str(), "delchan") {
                 mut del_name: String = m_ch.execute_confirmed_delchan(rest, &mut G_STATE_PTR.*, target_copy.as_str(), reason_copy.as_str()) catch {
                     mut err_e: Embed = ui.embed_error("Delete Channel Failed", "Discord rejected channel deletion (check `MANAGE_CHANNELS`).");
@@ -675,6 +784,21 @@ proc on_interaction(rest: RestClient, interaction: &InteractionEvent): void {
         return;
     }
 
+    if s.eq(name, "serverinfo") {
+        mut info: GuildInfo = g_mod.get_guild(rest, interaction.&.guild_id.as_str(), true) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+            ix.reply_interaction(rest, interaction, "Could not fetch server info.", true) catch {};
+            return;
+        };
+        defer info.deinit();
+        mut e: Embed = m_g.build_guild_info_embed(&info);
+        defer e.deinit();
+        ix.reply_interaction_embed(rest, interaction, "", &e, false) catch {
+            G_STATE_PTR.*.errors_logged = G_STATE_PTR.*.errors_logged + 1;
+        };
+        return;
+    }
+
     ix.reply_interaction(rest, interaction, "Unknown slash command.", true) catch {};
 }
 
@@ -733,7 +857,15 @@ proc register_m1_commands(rest: RestClient, app_id: str, guild_id: str): void {
     };
     r6.deinit();
 
-    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll, /chinfo");
+    mut srv_cmd: SlashCommand = SlashCommand.init("serverinfo", "Inspect server metadata and approximate counts");
+    defer srv_cmd.deinit();
+    mut r7 = cmds.register_guild_command(rest, app_id, guild_id, &srv_cmd) catch {
+        io.println("[tinoguard] warning: could not register /serverinfo");
+        return;
+    };
+    r7.deinit();
+
+    io.println("[tinoguard] registered guild slash commands: /ping, /help, /stats, /confirm-demo, /quickpoll, /chinfo, /serverinfo");
 }
 
 pub proc main(): i32 {
