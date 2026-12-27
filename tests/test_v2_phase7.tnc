@@ -1,0 +1,127 @@
+//! Phase 7 (v0.2.0) built-in `#test` suite for tinocord:
+//! Channels, Permission Overwrites & Invites (`src/channels.tnc`).
+
+import std.collections.string : String;
+import std.string as s;
+import ..src.snowflake : Snowflake;
+import ..src.flags : CHAN_FLAG_OBFUSCATED, HIDDEN_CHANNEL_NAME, CHANNEL_GUILD_TEXT;
+import ..src.permissions : Permissions, PermissionOverwrite, OVERWRITE_ROLE, PERM_VIEW_CHANNEL, PERM_SEND_MESSAGES;
+import ..src.patch : PatchStr, PatchBool, PatchSnowflake, PatchU64;
+import ..src.channels as ch;
+import ..src.channels : ChannelInfo, InviteInfo, CreateChannelOptions, ModifyChannelOptions, CreateInviteOptions, MAX_SLOWMODE_SECONDS, MAX_INVITE_AGE_SECONDS;
+
+proc create_chan_fails(opts: CreateChannelOptions): bool {
+    mut b: String = ch.build_create_channel_body(opts) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+proc create_invite_fails(opts: CreateInviteOptions): bool {
+    mut b: String = ch.build_create_invite_body(opts) catch {
+        return true;
+    };
+    b.deinit();
+    return false;
+}
+
+#test "v2 phase7: create channel with permission overwrites and slowmode guard"
+proc test_create_channel_body(): void {
+    mut ows: [1]PermissionOverwrite = [
+        PermissionOverwrite {
+            .id = Snowflake { .raw = 999 },
+            .kind = OVERWRITE_ROLE,
+            .allow = Permissions.from_raw(PERM_VIEW_CHANNEL),
+            .deny = Permissions.from_raw(PERM_SEND_MESSAGES),
+    },
+    ];
+    mut opts: CreateChannelOptions = CreateChannelOptions.text("announcements");
+    opts.topic = "Server updates";
+    opts.parent_id = "12345";
+    opts.rate_limit_per_user = 10;
+    opts.overwrites = ows[0..1];
+
+    mut body: String = ch.build_create_channel_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"name\":\"announcements\""));
+    @assert(s.contains(body.as_str(), "\"type\":0"));
+    @assert(s.contains(body.as_str(), "\"topic\":\"Server updates\""));
+    @assert(s.contains(body.as_str(), "\"parent_id\":\"12345\""));
+    @assert(s.contains(body.as_str(), "\"rate_limit_per_user\":10"));
+    @assert(s.contains(body.as_str(), "\"permission_overwrites\":[{\"id\":\"999\",\"type\":0"));
+
+    // Invalid empty name & slowmode > 21600s
+    @assert(create_chan_fails(CreateChannelOptions.text("")));
+    mut bad_slow: CreateChannelOptions = CreateChannelOptions.text("slow");
+    bad_slow.rate_limit_per_user = MAX_SLOWMODE_SECONDS + 1;
+    @assert(create_chan_fails(bad_slow));
+}
+
+#test "v2 phase7: tri-state ModifyChannelOptions and permission overwrite body"
+proc test_modify_channel_and_overwrite(): void {
+    mut opts: ModifyChannelOptions = ModifyChannelOptions.empty();
+    opts.name = PatchStr.of("general-chat");
+    opts.topic = PatchStr.null_val();
+    opts.parent_id = PatchSnowflake.null_val();
+    opts.nsfw = PatchBool.of(false);
+    opts.rate_limit_per_user = PatchU64.of(5);
+
+    mut body: String = ch.build_modify_channel_body(opts) catch {
+        @assert(false);
+        return;
+    };
+    defer body.deinit();
+    @assert(s.contains(body.as_str(), "\"name\":\"general-chat\""));
+    @assert(s.contains(body.as_str(), "\"topic\":null"));
+    @assert(s.contains(body.as_str(), "\"parent_id\":null"));
+    @assert(s.contains(body.as_str(), "\"nsfw\":false"));
+    @assert(s.contains(body.as_str(), "\"rate_limit_per_user\":5"));
+
+    mut ow_body: String = ch.build_permission_overwrite_body(OVERWRITE_ROLE, Permissions.from_raw(PERM_VIEW_CHANNEL), Permissions.from_raw(PERM_SEND_MESSAGES));
+    defer ow_body.deinit();
+    @assert(s.contains(ow_body.as_str(), "\"type\":0"));
+    @assert(s.contains(ow_body.as_str(), "\"allow\":\"1024\""));
+    @assert(s.contains(ow_body.as_str(), "\"deny\":\"2048\""));
+}
+
+#test "v2 phase7: parse channel (incl. Nov 2026 obfuscated flag), invite, and paths"
+proc test_parse_channel_and_invite(): void {
+    let raw_ch: str = "{\"id\":\"500\",\"type\":0,\"guild_id\":\"100\",\"name\":\"___hidden___\",\"flags\":131072,\"nsfw\":false,\"position\":3}";
+    mut info: ChannelInfo = ch.parse_channel(raw_ch) catch {
+        @assert(false);
+        return;
+    };
+    defer info.deinit();
+    @assert(s.eq(info.id.as_str(), "500"));
+    @assert(info.kind == CHANNEL_GUILD_TEXT);
+    @assert(s.eq(info.name.as_str(), HIDDEN_CHANNEL_NAME));
+    @assert(info.flags.has(CHAN_FLAG_OBFUSCATED));
+    @assert(info.flags.is_obfuscated());
+
+    let raw_inv: str = "{\"code\":\"tinoc2026\",\"guild\":{\"id\":\"100\"},\"channel\":{\"id\":\"500\"},\"max_age\":86400,\"max_uses\":10,\"temporary\":false,\"uses\":2}";
+    mut inv: InviteInfo = ch.parse_invite(raw_inv) catch {
+        @assert(false);
+        return;
+    };
+    defer inv.deinit();
+    @assert(s.eq(inv.code.as_str(), "tinoc2026"));
+    @assert(s.eq(inv.guild_id.as_str(), "100"));
+    @assert(s.eq(inv.channel_id.as_str(), "500"));
+    @assert(inv.uses == 2);
+
+    mut p_inv: String = ch.path_invite("tinoc2026", true, true);
+    defer p_inv.deinit();
+    @assert(s.eq(p_inv.as_str(), "/invites/tinoc2026?with_counts=true&with_expiration=true"));
+
+    mut bad_inv: CreateInviteOptions = CreateInviteOptions.default();
+    bad_inv.max_age = MAX_INVITE_AGE_SECONDS + 1;
+    @assert(create_invite_fails(bad_inv));
+
+    mut dm: String = ch.build_create_dm_body("777");
+    defer dm.deinit();
+    @assert(s.eq(dm.as_str(), "{\"recipient_id\":\"777\"}"));
+}

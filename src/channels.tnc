@@ -1,0 +1,553 @@
+//! Discord API v10 Channels, Permission Overwrites & Invites (`tinocord.channels`).
+//!
+//! Covers channel CRUD (including tri-state `PATCH /channels/{id}`), DM channel
+//! creation, per-channel permission overwrites (`PUT/DELETE /permissions/{id}`),
+//! and invite creation/lookup/deletion with `X-Audit-Log-Reason` support.
+
+import std.mem : Arena, kb;
+import std.collections.string : String;
+import std.json.parser as jp;
+import std.json.value as jv;
+import std.json.writer as jw;
+import .error : DiscordErr;
+import .snowflake : Snowflake;
+import .flags : ChannelFlags, CHANNEL_GUILD_TEXT;
+import .permissions : Permissions, PermissionOverwrite;
+import .patch : PatchStr, PatchI64, PatchU64, PatchBool, PatchSnowflake, write_patch_str, write_patch_i64, write_patch_u64, write_patch_bool, write_patch_snowflake;
+import .rest : RestClient, HttpResponse, RequestOptions, utf8_char_count, map_http_status_err;
+
+pub const MAX_CHANNEL_NAME_LEN: usize = 100;
+pub const MAX_CHANNEL_TOPIC_LEN: usize = 1024;
+pub const MAX_SLOWMODE_SECONDS: u32 = 21600;
+pub const MAX_INVITE_AGE_SECONDS: u32 = 604800;
+pub const MAX_INVITE_USES: u32 = 100;
+
+const EMPTY_OVERWRITES: [1]PermissionOverwrite = [
+    PermissionOverwrite {
+        .id = Snowflake { .raw = 0 },
+        .kind = 0,
+        .allow = Permissions { .bits = 0 },
+        .deny = Permissions { .bits = 0 },
+},
+];
+
+// === Channel & Invite Models ===
+
+/// Parsed Discord Channel object.
+pub struct ChannelInfo {
+    pub id: String;
+    pub kind: u8;
+    pub guild_id: String;
+    pub name: String;
+    pub topic: String;
+    pub parent_id: String;
+    pub position: i64;
+    pub nsfw: bool;
+    pub rate_limit_per_user: i64;
+    pub flags: ChannelFlags;
+}
+
+pub proc (ch: &mut ChannelInfo) deinit(): void {
+    ch.&.id.deinit();
+    ch.&.guild_id.deinit();
+    ch.&.name.deinit();
+    ch.&.topic.deinit();
+    ch.&.parent_id.deinit();
+}
+
+/// Parsed Discord Invite object.
+pub struct InviteInfo {
+    pub code: String;
+    pub guild_id: String;
+    pub channel_id: String;
+    pub max_age: i64;
+    pub max_uses: i64;
+    pub temporary: bool;
+    pub uses: i64;
+}
+
+pub proc (inv: &mut InviteInfo) deinit(): void {
+    inv.&.code.deinit();
+    inv.&.guild_id.deinit();
+    inv.&.channel_id.deinit();
+}
+
+// === Path Builders ===
+
+pub proc path_channel(channel_id: str): String {
+    mut p: String = String.from_str("/channels/");
+    p.push_str(channel_id);
+    return p;
+}
+
+pub proc path_guild_channels(guild_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/channels");
+    return p;
+}
+
+pub proc path_channel_permission(channel_id: str, overwrite_id: str): String {
+    mut p: String = path_channel(channel_id);
+    p.push_str("/permissions/");
+    p.push_str(overwrite_id);
+    return p;
+}
+
+pub proc path_channel_invites(channel_id: str): String {
+    mut p: String = path_channel(channel_id);
+    p.push_str("/invites");
+    return p;
+}
+
+pub proc path_guild_invites(guild_id: str): String {
+    mut p: String = String.from_str("/guilds/");
+    p.push_str(guild_id);
+    p.push_str("/invites");
+    return p;
+}
+
+pub proc path_invite(code: str, with_counts: bool, with_expiration: bool): String {
+    mut p: String = String.from_str("/invites/");
+    p.push_str(code);
+    mut has_q: bool = false;
+    if with_counts {
+        p.push_str("?with_counts=true");
+        has_q = true;
+    }
+    if with_expiration {
+        if has_q {
+            p.push_str("&with_expiration=true");
+        } else {
+            p.push_str("?with_expiration=true");
+        }
+    }
+    return p;
+}
+
+pub proc path_user_dms(): str {
+    return "/users/@me/channels";
+}
+
+// === Builders ===
+
+/// Options for creating a guild channel (`POST /guilds/{id}/channels`).
+pub struct CreateChannelOptions {
+    pub name: str;
+    pub kind: u8;
+    pub topic: str;
+    pub parent_id: str;
+    pub nsfw: bool;
+    pub rate_limit_per_user: u32;
+    pub bitrate: u32;
+    pub user_limit: u32;
+    pub overwrites: []PermissionOverwrite;
+}
+
+pub proc CreateChannelOptions.text(name: str): CreateChannelOptions {
+    return CreateChannelOptions {
+        .name = name,
+        .kind = CHANNEL_GUILD_TEXT,
+        .topic = "",
+        .parent_id = "",
+        .nsfw = false,
+        .rate_limit_per_user = 0,
+        .bitrate = 0,
+        .user_limit = 0,
+        .overwrites = EMPTY_OVERWRITES[0..0],
+    };
+}
+
+/// Serializes `CreateChannelOptions` into a validated Discord JSON body.
+pub proc build_create_channel_body(opts: CreateChannelOptions): DiscordErr!String {
+    let n_len: usize = utf8_char_count(opts.name);
+    if n_len == 0 {
+        return DiscordErr.InvalidArgument;
+    }
+    if n_len > MAX_CHANNEL_NAME_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if utf8_char_count(opts.topic) > MAX_CHANNEL_TOPIC_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if opts.rate_limit_per_user > MAX_SLOWMODE_SECONDS {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("name", opts.name);
+    w.field_u64("type", @cast(u64, opts.kind));
+    if opts.topic.len > 0 {
+        w.field_str("topic", opts.topic);
+    }
+    if opts.parent_id.len > 0 {
+        w.field_str("parent_id", opts.parent_id);
+    }
+    if opts.nsfw {
+        w.field_bool("nsfw", true);
+    }
+    if opts.rate_limit_per_user > 0 {
+        w.field_u64("rate_limit_per_user", @cast(u64, opts.rate_limit_per_user));
+    }
+    if opts.bitrate > 0 {
+        w.field_u64("bitrate", @cast(u64, opts.bitrate));
+    }
+    if opts.user_limit > 0 {
+        w.field_u64("user_limit", @cast(u64, opts.user_limit));
+    }
+    if opts.overwrites.len > 0 {
+        w.key("permission_overwrites");
+        w.begin_array();
+        mut i: usize = 0;
+        while i < opts.overwrites.len {
+            let ow: PermissionOverwrite = opts.overwrites[i];
+            mut id_s: String = String.init();
+            defer id_s.deinit();
+            id_s.push_u64(ow.id.raw);
+            mut allow_s: String = ow.allow.to_string();
+            defer allow_s.deinit();
+            mut deny_s: String = ow.deny.to_string();
+            defer deny_s.deinit();
+            w.begin_object();
+            w.field_str("id", id_s.as_str());
+            w.field_u64("type", @cast(u64, ow.kind));
+            w.field_str("allow", allow_s.as_str());
+            w.field_str("deny", deny_s.as_str());
+            w.end_object();
+            i = i + 1;
+        }
+        w.end_array();
+    }
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Tri-state options for modifying a channel (`PATCH /channels/{id}`).
+pub struct ModifyChannelOptions {
+    pub name: PatchStr;
+    pub topic: PatchStr;
+    pub nsfw: PatchBool;
+    pub parent_id: PatchSnowflake;
+    pub rate_limit_per_user: PatchU64;
+    pub position: PatchI64;
+    pub flags: PatchU64;
+}
+
+pub proc ModifyChannelOptions.empty(): ModifyChannelOptions {
+    return ModifyChannelOptions {
+        .name = PatchStr.unset(),
+        .topic = PatchStr.unset(),
+        .nsfw = PatchBool.unset(),
+        .parent_id = PatchSnowflake.unset(),
+        .rate_limit_per_user = PatchU64.unset(),
+        .position = PatchI64.unset(),
+        .flags = PatchU64.unset(),
+    };
+}
+
+/// Serializes `ModifyChannelOptions` into a validated Discord JSON PATCH payload.
+pub proc build_modify_channel_body(opts: ModifyChannelOptions): DiscordErr!String {
+    if opts.name.is_value() {
+        let n_len: usize = utf8_char_count(opts.name.value);
+        if n_len == 0 {
+            return DiscordErr.InvalidArgument;
+        }
+        if n_len > MAX_CHANNEL_NAME_LEN {
+            return DiscordErr.PayloadTooLarge;
+        }
+    }
+    if opts.topic.is_value() and utf8_char_count(opts.topic.value) > MAX_CHANNEL_TOPIC_LEN {
+        return DiscordErr.PayloadTooLarge;
+    }
+    if opts.rate_limit_per_user.is_value() and opts.rate_limit_per_user.value > @cast(u64, MAX_SLOWMODE_SECONDS) {
+        return DiscordErr.InvalidArgument;
+    }
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    write_patch_str(&mut w, "name", opts.name);
+    write_patch_str(&mut w, "topic", opts.topic);
+    write_patch_bool(&mut w, "nsfw", opts.nsfw);
+    write_patch_snowflake(&mut w, "parent_id", opts.parent_id);
+    write_patch_u64(&mut w, "rate_limit_per_user", opts.rate_limit_per_user);
+    write_patch_i64(&mut w, "position", opts.position);
+    write_patch_u64(&mut w, "flags", opts.flags);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds the JSON body for `PUT /channels/{cid}/permissions/{overwrite_id}`.
+pub proc build_permission_overwrite_body(overwrite_type: u8, allow: Permissions, deny: Permissions): String {
+    mut allow_s: String = allow.to_string();
+    defer allow_s.deinit();
+    mut deny_s: String = deny.to_string();
+    defer deny_s.deinit();
+
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_u64("type", @cast(u64, overwrite_type));
+    w.field_str("allow", allow_s.as_str());
+    w.field_str("deny", deny_s.as_str());
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Options for creating a channel invite (`POST /channels/{id}/invites`).
+pub struct CreateInviteOptions {
+    pub max_age: u32;
+    pub max_uses: u32;
+    pub temporary: bool;
+    pub unique: bool;
+}
+
+pub proc CreateInviteOptions.default(): CreateInviteOptions {
+    return CreateInviteOptions {
+        .max_age = 86400,
+        .max_uses = 0,
+        .temporary = false,
+        .unique = false,
+    };
+}
+
+/// Serializes `CreateInviteOptions` into a validated Discord JSON body.
+pub proc build_create_invite_body(opts: CreateInviteOptions): DiscordErr!String {
+    if opts.max_age > MAX_INVITE_AGE_SECONDS or opts.max_uses > MAX_INVITE_USES {
+        return DiscordErr.InvalidArgument;
+    }
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_u64("max_age", @cast(u64, opts.max_age));
+    w.field_u64("max_uses", @cast(u64, opts.max_uses));
+    w.field_bool("temporary", opts.temporary);
+    w.field_bool("unique", opts.unique);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+/// Builds `{"recipient_id":"..."}` for `POST /users/@me/channels`.
+pub proc build_create_dm_body(recipient_id: str): String {
+    mut w: jw.JsonWriter = jw.JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("recipient_id", recipient_id);
+    w.end_object();
+    return String.from_str(w.as_str());
+}
+
+// === Parsers ===
+
+proc opt_str(obj: jv.JsonValue, key: str): str {
+    let v = obj.get_str(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return "";
+}
+
+proc opt_i64(obj: jv.JsonValue, key: str, def_val: i64): i64 {
+    let v = obj.get_i64(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return def_val;
+}
+
+proc opt_bool(obj: jv.JsonValue, key: str): bool {
+    let v = obj.get_bool(key);
+    if v.is_some() {
+        return v.unwrap();
+    }
+    return false;
+}
+
+/// Parses a Discord Channel JSON payload into `ChannelInfo`.
+pub proc parse_channel(json_body: str): DiscordErr!ChannelInfo {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    let kind_i: i64 = opt_i64(root, "type", 0);
+    let flags_i: i64 = opt_i64(root, "flags", 0);
+    mut flags_u: u64 = 0;
+    if flags_i > 0 {
+        flags_u = @cast(u64, flags_i);
+    }
+    return ChannelInfo {
+        .id = String.from_str(opt_str(root, "id")),
+        .kind = @cast(u8, kind_i),
+        .guild_id = String.from_str(opt_str(root, "guild_id")),
+        .name = String.from_str(opt_str(root, "name")),
+        .topic = String.from_str(opt_str(root, "topic")),
+        .parent_id = String.from_str(opt_str(root, "parent_id")),
+        .position = opt_i64(root, "position", 0),
+        .nsfw = opt_bool(root, "nsfw"),
+        .rate_limit_per_user = opt_i64(root, "rate_limit_per_user", 0),
+        .flags = ChannelFlags.from_raw(flags_u),
+    };
+}
+
+/// Parses a Discord Invite JSON payload into `InviteInfo`.
+pub proc parse_invite(json_body: str): DiscordErr!InviteInfo {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let root: jv.JsonValue = jp.parse(&mut arena, json_body) catch {
+        return DiscordErr.JsonError;
+    };
+    if !root.is_object() {
+        return DiscordErr.JsonError;
+    }
+    mut gid: str = "";
+    let g_opt = root.get("guild");
+    if g_opt.is_some() {
+        let g: jv.JsonValue = g_opt.unwrap();
+        if g.is_object() {
+            gid = opt_str(g, "id");
+        }
+    }
+    mut cid: str = "";
+    let c_opt = root.get("channel");
+    if c_opt.is_some() {
+        let c: jv.JsonValue = c_opt.unwrap();
+        if c.is_object() {
+            cid = opt_str(c, "id");
+        }
+    }
+    return InviteInfo {
+        .code = String.from_str(opt_str(root, "code")),
+        .guild_id = String.from_str(gid),
+        .channel_id = String.from_str(cid),
+        .max_age = opt_i64(root, "max_age", 0),
+        .max_uses = opt_i64(root, "max_uses", 0),
+        .temporary = opt_bool(root, "temporary"),
+        .uses = opt_i64(root, "uses", 0),
+    };
+}
+
+// === REST Calls ===
+
+pub proc get_channel(client: RestClient, channel_id: str): DiscordErr!ChannelInfo {
+    mut path: String = path_channel(channel_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_channel(resp.body.as_str());
+}
+
+pub proc create_guild_channel(client: RestClient, guild_id: str, opts: CreateChannelOptions, audit_reason: str): DiscordErr!ChannelInfo {
+    mut path: String = path_guild_channels(guild_id);
+    defer path.deinit();
+    mut body: String = try build_create_channel_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_channel(resp.body.as_str());
+}
+
+pub proc modify_channel(client: RestClient, channel_id: str, opts: ModifyChannelOptions, audit_reason: str): DiscordErr!ChannelInfo {
+    mut path: String = path_channel(channel_id);
+    defer path.deinit();
+    mut body: String = try build_modify_channel_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PATCH", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_channel(resp.body.as_str());
+}
+
+pub proc delete_channel(client: RestClient, channel_id: str, audit_reason: str): DiscordErr!ChannelInfo {
+    mut path: String = path_channel(channel_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_channel(resp.body.as_str());
+}
+
+pub proc edit_channel_permissions(client: RestClient, channel_id: str, overwrite_id: str, overwrite_type: u8, allow: Permissions, deny: Permissions, audit_reason: str): DiscordErr!void {
+    mut path: String = path_channel_permission(channel_id, overwrite_id);
+    defer path.deinit();
+    mut body: String = build_permission_overwrite_body(overwrite_type, allow, deny);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("PUT", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc delete_channel_permission(client: RestClient, channel_id: str, overwrite_id: str, audit_reason: str): DiscordErr!void {
+    mut path: String = path_channel_permission(channel_id, overwrite_id);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return;
+}
+
+pub proc create_channel_invite(client: RestClient, channel_id: str, opts: CreateInviteOptions, audit_reason: str): DiscordErr!InviteInfo {
+    mut path: String = path_channel_invites(channel_id);
+    defer path.deinit();
+    mut body: String = try build_create_invite_body(opts);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.request_with_options("POST", path.as_str(), body.as_str(), RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_invite(resp.body.as_str());
+}
+
+pub proc get_invite(client: RestClient, code: str, with_counts: bool, with_expiration: bool): DiscordErr!InviteInfo {
+    mut path: String = path_invite(code, with_counts, with_expiration);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.get(path.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_invite(resp.body.as_str());
+}
+
+pub proc delete_invite(client: RestClient, code: str, audit_reason: str): DiscordErr!InviteInfo {
+    mut path: String = path_invite(code, false, false);
+    defer path.deinit();
+    mut resp: HttpResponse = try client.request_with_options("DELETE", path.as_str(), "", RequestOptions.with_reason(audit_reason));
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_invite(resp.body.as_str());
+}
+
+pub proc create_dm_channel(client: RestClient, recipient_id: str): DiscordErr!ChannelInfo {
+    mut body: String = build_create_dm_body(recipient_id);
+    defer body.deinit();
+    mut resp: HttpResponse = try client.post(path_user_dms(), body.as_str());
+    defer resp.deinit();
+    if !resp.is_ok() {
+        return map_http_status_err(resp.status);
+    }
+    return parse_channel(resp.body.as_str());
+}
